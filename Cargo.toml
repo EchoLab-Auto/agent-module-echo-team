@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = ["crates/agent-module-echo-team"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/EchoLab-Auto/agent-module-echo-team"
+
+# 只列通用第三方库 + 上游 Echo 仓依赖。本仓不含任何宿主应用代码。
+[workspace.dependencies]
+# EchoTeam 的领域模型与线协议（`Message` / `Channel` / `AgentInbound` …）。
+#
+# 只依赖这一个 crate，而且它是**零网络依赖**的纯类型层——所以这里可以放心用
+# git 引用：协议类型会被静态链接进本模块自己的二进制，与宿主进程里的任何东西
+# 都不同源也不需要同源（与 checklist / subagent 那种 `Box<dyn Module>` 进同一
+# 进程的模块有本质区别，那几个必须 patch 回本地工作区）。
+#
+# 上游还没有打 tag，只能跟 branch。破坏性协议改动在那边会升
+# `PROTOCOL_VERSION`，届时这里跟着升版本号即可。
+echoteam-domain = { git = "https://github.com/EchoLab-Auto/EchoTeamServer", branch = "main" }
+
+# MCP 服务端侧：`ServerHandler` + `serve(stdio)`。
+# 与 Core 的 `agent-module-mcp` 用同一版本，免得两侧对同一份规范的理解分叉。
+rmcp = { version = "3.13.0", features = ["transport-io"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+
+# ── 本机联调（可选）────────────────────────────────────────────────────
+#
+# 改了 EchoTeamServer 的协议、还没推上去时，本仓独立 `cargo build` 会拉到
+# 旧的 git 版本（可能缺字段）。此时把下面这段插到 `[workspace]` 之上，用本机
+# 工作区顶掉 git 版本：
+#
+# [patch."https://github.com/EchoLab-Auto/EchoTeamServer"]
+# echoteam-domain = { path = "/home/evence/code_file/gitlab/echo-tech/EchoTeamServer/crates/echoteam-domain" }
