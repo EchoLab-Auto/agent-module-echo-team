@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/agent-module-echo-team"]
+members = ["crates/echoteam-mcp", "crates/agent-module-echo-team"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,9 +21,15 @@ repository = "https://github.com/EchoLab-Auto/agent-module-echo-team"
 # `PROTOCOL_VERSION`，届时这里跟着升版本号即可。
 echoteam-domain = { git = "https://github.com/EchoLab-Auto/EchoTeamServer", branch = "main" }
 
+# 框架：模块协议的服务端侧（`ModuleHandler` + `serve_stdio`）。
+# 与 Core 同一个 tag，避免同一进程里出现两份框架类型。
+echo-module-sdk = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.19.4" }
+
 # MCP 服务端侧：`ServerHandler` + `serve(stdio)`。
 # 与 Core 的 `agent-module-mcp` 用同一版本，免得两侧对同一份规范的理解分叉。
-rmcp = { version = "3.13.0", features = ["transport-io"] }
+# 服务端 + 客户端：本 crate 既当 MCP server（给第三方宿主），
+# 也被 agent-module-echo-team 当 client 用（进程内一遍 MCP）。
+rmcp = { version = "3.13.0", features = ["client", "transport-io", "transport-async-rw"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"

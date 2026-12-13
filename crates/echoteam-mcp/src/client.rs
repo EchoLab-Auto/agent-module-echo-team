@@ -15,7 +15,7 @@
 //! 否则响应够快时会先到、发现没人等、然后被丢掉。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +75,33 @@ struct Inner {
     events_rx: Mutex<mpsc::Receiver<AgentOutbound>>,
     /// `request_id` 序号。
     seq: AtomicU64,
+    /// 已请求停止（`LinkHandle::shutdown` 或句柄 drop 时置位）。
+    closed: AtomicBool,
+    /// 唤醒正在退避 / 等帧的监督循环。
+    shutdown: tokio::sync::Notify,
+}
+
+/// 监督循环的停止句柄。drop = 关连接。
+///
+/// 为什么要单独一个类型而不是靠 `Client` 的 drop：`Client` 是 `Arc` 语义的
+/// 克隆体，随便哪个克隆 drop 都不该把连接关掉；而循环自己又持有 `Arc<Inner>`，
+/// 所以"最后一个句柄消失"这件事只能有一个明确的载体。
+pub struct LinkHandle {
+    inner: Arc<Inner>,
+}
+
+impl LinkHandle {
+    /// 主动停下（幂等）。
+    pub fn shutdown(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.shutdown.notify_waiters();
+    }
+}
+
+impl Drop for LinkHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// 连到 Team 的客户端。克隆无意义，`spawn` 一次即可。
@@ -97,16 +124,26 @@ impl Client {
                 events_tx,
                 events_rx: Mutex::new(events_rx),
                 seq: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
+                shutdown: tokio::sync::Notify::new(),
             }),
         }
     }
 
     /// 启动后台监督循环（连上、收发、断了重连），立刻返回。
-    pub fn spawn(&self) {
+    ///
+    /// 返回的 [`LinkHandle`] 负责停止它。**必须持有**：drop 掉句柄就等于
+    /// 关掉连接。宿主进程里（`main.rs`）可以不管，进程退出自然结束；而
+    /// `agent-module-echo-team` 会在换设置时重建会话，旧的循环必须真的停下来
+    /// ——否则每改一次设置就多一个用旧令牌连旧地址的循环，越积越多。
+    pub fn spawn(&self) -> LinkHandle {
         let inner = self.inner.clone();
         tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
             loop {
+                if inner.closed.load(Ordering::SeqCst) {
+                    break;
+                }
                 match session(&inner).await {
                     Ok(()) => {
                         tracing::info!("连接已关闭，1s 后重连");
@@ -116,10 +153,18 @@ impl Client {
                         tracing::warn!(%error, "连接失败，{}s 后重连", backoff.as_secs());
                     }
                 }
-                tokio::time::sleep(backoff).await;
+                // 退避期间也要能被叫醒：否则关连接要等到最长 30 秒之后
+                tokio::select! {
+                    _ = inner.shutdown.notified() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
+            tracing::debug!("监督循环已退出");
         });
+        LinkHandle {
+            inner: self.inner.clone(),
+        }
     }
 
     pub async fn state(&self) -> LinkState {
@@ -294,6 +339,7 @@ async fn session(inner: &Arc<Inner>) -> anyhow::Result<()> {
                 }
                 None => break Ok(()),
             },
+            _ = inner.shutdown.notified() => break Ok(()),
             incoming = stream.next() => match incoming {
                 Some(Ok(WsMessage::Text(text))) => handle_down(inner, text.as_str()).await,
                 Some(Ok(WsMessage::Ping(payload))) => {

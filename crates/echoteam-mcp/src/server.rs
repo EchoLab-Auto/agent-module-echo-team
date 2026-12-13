@@ -14,14 +14,16 @@ use echoteam_domain::model::{Channel, ChannelKind, Member, Presence};
 use echoteam_domain::protocol::{AgentOutbound, TriggerKind};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, ServerCapabilities, ServerConfig, ToolsCapability,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+    GetPromptResponse, Implementation, JsonObject, ListPromptsResult,
+    ListToolsResult, PromptsCapability, ServerCapabilities, ServerConfig, ToolsCapability,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
 
 use crate::client::{Client, LinkState};
 use crate::config::Config;
+use crate::prompts;
 use crate::tools;
 
 /// `team_read_messages` 的缺省条数。
@@ -43,10 +45,12 @@ impl ServerHandler for TeamServer {
         // `ServerCapabilities` 是 non_exhaustive：只能用 Default + 字段赋值
         let mut capabilities = ServerCapabilities::default();
         capabilities.tools = Some(ToolsCapability::default());
+        // 提示词与工具同源：都是「服务端知道、客户端不该硬编码」的知识
+        capabilities.prompts = Some(PromptsCapability::default());
         let mut info = ServerConfig::new(capabilities);
         let mut implementation = Implementation::default();
-        implementation.name = "agent-module-echo-team".to_string();
-        implementation.version = env!("CARGO_PKG_VERSION").to_string();
+        implementation.name = crate::SERVER_NAME.to_string();
+        implementation.version = crate::SERVER_VERSION.to_string();
         info.server_info = implementation;
         info.instructions = Some(
             "EchoTeam 的频道读写工具。第一次用先调 team_whoami 确认身份与可见频道；\
@@ -66,6 +70,29 @@ impl ServerHandler for TeamServer {
             tools: tools::all(),
             ..Default::default()
         })
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        Ok(ListPromptsResult {
+            prompts: prompts::list(),
+            ..Default::default()
+        })
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        prompts::get(&request.name)
+            .map(GetPromptResponse::from)
+            .ok_or_else(|| {
+                McpError::invalid_params(format!("没有名为「{}」的提示词", request.name), None)
+            })
     }
 
     async fn call_tool(

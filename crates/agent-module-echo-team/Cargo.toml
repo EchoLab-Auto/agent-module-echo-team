@@ -4,16 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "EchoTeam 频道模块（echo-agent.echo-team）：把 Team 的频道读写暴露成 MCP 工具，让 echo-agent 用 Agent 账号操作 Team"
+description = "EchoTeam 频道模块（echo-agent.echo-team）：以 MCP 为能力来源，把 Team 的工具与提示词交给 Core，另加面板配置卡片"
 
 [dependencies]
-# 协议类型与模型（Block / Message / Member / AgentInbound / AgentOutbound）
-echoteam-domain = { workspace = true }
-# MCP 服务端侧：ServerHandler + serve(stdio)
+# 能力来源：**MCP**。工具与提示词都从这边问出来，本模块不自己定义一份。
+# 进程内跑一遍 MCP（见 src/mcp_host.rs），同一个 crate 也能编成独立二进制
+# 给第三方 MCP 宿主用。
+echoteam-mcp = { path = "../echoteam-mcp" }
+
+# 宿主侧：模块协议（`ModuleHandler` + `serve_stdio`）。
+echo-module-sdk = { workspace = true }
+
 rmcp = { workspace = true }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
-futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
@@ -21,6 +24,11 @@ tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 
 # 独立产物：`agent-module-echo-team` 二进制（`kind = "stdio"` 的宿主条目用它）。
+# 同时提供 lib：协议层与 MCP 会话都要能被集成测试直接驱动。
+[lib]
+name = "agent_module_echo_team"
+path = "src/lib.rs"
+
 [[bin]]
 name = "agent-module-echo-team"
 path = "src/main.rs"
