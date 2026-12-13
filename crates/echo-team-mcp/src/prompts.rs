@@ -71,6 +71,17 @@ pub fn list() -> Vec<Prompt> {
         .collect()
 }
 
+/// 按名字取模板正文（纯文本）；`None` = 没有这个模板。
+///
+/// 给不经过 MCP 的调用方用（`agent-module-echo-team` 要把正文交给 Core 的
+/// 文本装配，那条路不经过 MCP 的 `prompts/get`）。
+pub fn body(name: &str) -> Option<String> {
+    TEMPLATES
+        .iter()
+        .find(|item| item.name == name)
+        .map(|item| item.body.to_string())
+}
+
 /// 按名字取模板正文；`None` = 没有这个模板。
 pub fn get(name: &str) -> Option<GetPromptResult> {
     let template = TEMPLATES.iter().find(|item| item.name == name)?;

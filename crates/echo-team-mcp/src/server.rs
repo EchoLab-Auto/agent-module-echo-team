@@ -22,7 +22,6 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
 
 use crate::client::{Client, LinkState};
-use crate::config::Config;
 use crate::prompts;
 use crate::tools;
 
@@ -31,12 +30,11 @@ const DEFAULT_LIMIT: usize = 30;
 
 pub struct TeamServer {
     client: Client,
-    config: Config,
 }
 
 impl TeamServer {
-    pub fn new(client: Client, config: Config) -> Self {
-        Self { client, config }
+    pub fn new(client: Client) -> Self {
+        Self { client }
     }
 }
 
@@ -151,11 +149,24 @@ impl TeamServer {
             }
             LinkState::Connecting => Err(format!(
                 "还没连上 Team 服务端（{}）。进程会自动重连，稍后再试。",
-                self.config.url
+                self.client.config().await.url
             )),
-            LinkState::Down(reason) => Err(format!(
-                "与 Team 服务端的连接已断开：{reason}。进程会自动重连，稍后再试。"
-            )),
+            LinkState::Down(reason) => {
+                // "没配置"和"连不上"是两件事：前者用户要去填表，后者要检查网络
+                // 或服务端。混成一句话会让人对着一个填好的表单怀疑人生。
+                let config = self.client.config().await;
+                if config.missing().is_some() {
+                    Err(format!(
+                        "还没配置 EchoTeam：{reason}。\n\
+                         在面板侧边栏的 EchoTeam 卡片里填（或写进 {}）。",
+                        crate::config::settings_path().display()
+                    ))
+                } else {
+                    Err(format!(
+                        "与 Team 服务端的连接已断开：{reason}。进程会自动重连，稍后再试。"
+                    ))
+                }
+            }
         }
     }
 
@@ -278,8 +289,9 @@ impl TeamServer {
     }
 
     async fn wait_events(&self, args: &Option<JsonObject>) -> Result<String, String> {
-        let requested = arg_u64(args, "timeout_secs").unwrap_or(self.config.default_wait_secs);
-        let timeout = requested.clamp(1, self.config.max_wait_secs);
+        let config = self.client.config().await;
+        let requested = arg_u64(args, "timeout_secs").unwrap_or(config.default_wait_secs);
+        let timeout = requested.clamp(1, config.max_wait_secs);
 
         match self.client.next_event(Duration::from_secs(timeout)).await? {
             None => Ok(format!(

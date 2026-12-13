@@ -96,8 +96,8 @@ panel = [c for c in kinds.get("custom", []) if c.get("custom_kind") == "panel_ui
 texts = kinds.get("text", [])
 commands = kinds.get("command", [])
 
-check(f"六个工具（实际 {len(tools)}）", len(tools) == 6, str([t.get("name") for t in tools]))
-check("工具声明带 inputSchema", all(t["payload"].get("parameters") for t in tools), str(tools[:1]))
+# 工具由 echo-team-mcp 经 agent-module-mcp 提供，模块不该再声明一份
+check("模块不声明工具（工具归 MCP）", len(tools) == 0, str([t.get("name") for t in tools]))
 check("提示词文本块有 3 条", len(texts) == 3, str(texts))
 check("文本块键带模块前缀", all(t["key"].startswith(f"{MODULE_ID}:prompt:") for t in texts), str(texts))
 check("面板命令域已声明", any(c.get("name") == SETTINGS_METHOD for c in commands), str(commands))
@@ -135,15 +135,15 @@ result = invoke("c1", "team_whoami")
 outcome = result.get("outcome", {})
 check("工具调用有回执", result.get("call_id") == "c1", str(result))
 check(
-    "未配置时给出 not_configured",
-    outcome.get("status") == "error" and outcome.get("code") == "not_configured",
+    "模块不认识工具名（工具归 MCP）",
+    outcome.get("status") == "error" and outcome.get("code") == "unknown_contribution",
     str(outcome),
 )
-check(
-    "错误文案说清了缺什么",
-    "令牌" in str(outcome.get("message", "")),
-    str(outcome.get("message")),
-)
+
+# 提示词文本块：正文来自 echo-team-mcp 的同一份常量
+outcome = invoke("p1", f"{MODULE_ID}:prompt:reply_etiquette")["outcome"]
+check("提示词块返回 ok", outcome.get("status") == "ok", str(outcome))
+check("提示词正文非空", len(str(outcome.get("text", ""))) > 50, str(outcome)[:120])
 
 # ── 3. 设置命令域 ──
 def settings(action, **extra):
@@ -162,6 +162,11 @@ check(
     str(snapshot.get("path", "")).startswith(sandbox),
     str(snapshot.get("path")),
 )
+check(
+    "快照里有状态文件路径",
+    str(snapshot.get("status_path", "")).startswith(sandbox),
+    str(snapshot.get("status_path")),
+)
 
 # 写一份设置：地址指向一个关着的端口，令牌给个假的
 outcome = settings("set", url="ws://127.0.0.1:9/ws/agent", token="atk_smoke_secret_value")
@@ -170,7 +175,12 @@ saved = outcome.get("result") or {}
 check("set 里 saved=true", saved.get("saved") is True, str(saved))
 check(
     "set 明确报告连不上（而不是假装成功）",
-    saved.get("connected") is False and "连不上" in str(saved.get("message", "")),
+    saved.get("connected") is False,
+    str(saved),
+)
+check(
+    "set 解释了为什么（没有 echo-team-mcp 在跑）",
+    "echo-team-mcp" in str(saved.get("message", "")),
     str(saved),
 )
 

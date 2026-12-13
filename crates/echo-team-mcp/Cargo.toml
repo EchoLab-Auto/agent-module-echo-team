@@ -1,5 +1,5 @@
 [package]
-name = "echoteam-mcp"
+name = "echo-team-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -22,5 +22,5 @@ anyhow = { workspace = true }
 
 # 独立产物：`agent-module-echo-team` 二进制（`kind = "stdio"` 的宿主条目用它）。
 [[bin]]
-name = "echoteam-mcp"
+name = "echo-team-mcp"
 path = "src/main.rs"

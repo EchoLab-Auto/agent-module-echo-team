@@ -1,31 +1,40 @@
 # agent-module-echo-team
 
-EchoTeam 频道模块（EchoAgent 模块，**独立仓库交付**）：模块 id `echo-agent.echo-team`。
+EchoTeam 频道相关的两件东西（**独立仓库交付**）：
 
-让 echo-agent 用一个 EchoTeam 的 **Agent 账号**读写频道——发消息、翻历史、等被 @；
-**并且**在面板侧边栏有一张卡片，能直接改「连哪台 Team、用哪个身份」。
+| crate / 目录 | 是什么 | 谁拉起它 |
+|---|---|---|
+| `crates/echo-team-mcp` | **MCP server**：把 Team 的 Agent API 转成 MCP 工具 + 提示词 | Core 的 `agent-module-mcp`（以及 Claude Desktop 等） |
+| `crates/agent-module-echo-team` | **Core 模块**：面板侧边栏卡片（改地址/令牌、看状态） | `modules.toml` 的 `kind = "stdio"` 条目 |
+| `panel-ui/` | 卡片的 ES bundle | Panel 运行期 `import()` |
 
 ```text
-                    ┌─ 工具 / 提示词 ──> Core（模型看得见）
-面板卡片 ─> 模块 ────┤
-                    └─ 面板 UI 声明 ───> Panel（侧边栏卡片）
-             │
-             └─ MCP client ─> echoteam-mcp（同仓，进程内）─> Team /ws/agent
+agent-module-mcp（Core 内置的 MCP client）
+    │ spawn 子进程 + stdio，把工具接进工具表
+    ▼
+echo-team-mcp ──────────ws──────────> Team /ws/agent
+    │ ① 读 agent.json（每秒看 mtime）
+    │ ② 写 status.json（每 2 秒心跳）
+    ▼
+agent-module-echo-team ──> Panel 侧边栏卡片
+    │ ① 写 agent.json（面板改了设置）
+    │ ② 读 status.json（显示连没连上）
+    │ ③ 把提示词模板交给 Core
 ```
 
-## 本仓两个 crate
+## 为什么这么切
 
-| crate | 是什么 | 谁用 |
-|---|---|---|
-| `crates/echoteam-mcp` | MCP **server**（六个工具 + 三个提示词） | 第三方 MCP 宿主（Claude Desktop / Cursor）；也被本模块内嵌 |
-| `crates/agent-module-echo-team` | Core **模块**：把 MCP 的能力转交给 Core，另加面板卡片 | `modules.toml` 里的 `kind = "stdio"` 条目 |
+**能力和界面分开。** 工具是"模型能做什么"，由 MCP 定义；卡片是"人怎么配置它"，
+由 Core 模块提供。合在一起要么两套工具定义，要么一个模块里塞一个 MCP client
+（Core 里已经有一个了）。
 
-**为什么模块要"连一遍 MCP"而不是直接调函数**：因为"有哪些工具、提示词怎么写"
-该由 MCP 那边定义。模块只是问出来再转交，于是第三方宿主与 Core 看到的永远是
-同一批东西——不存在"给 Claude 用的那份忘了同步"。
+**模块不连 Team。** 服务端同一个 agent 只保留最后一条连接。模块要是也连一条，
+两个客户端会互相踢——那比"看不到状态"严重得多。所以连接只有 `echo-team-mcp`
+一条，模块通过两个文件跟它协作。
 
-**而面板卡片是纯 MCP 给不了的**：它需要"被 Core 挂载的模块"这个身份。这正是
-本模块存在的第二个理由。
+**提示词为什么要经过模块。** `agent-module-mcp` 目前只转发 MCP 的工具，不转发
+`prompts`。所以提示词进不了 Core 的提示词装配，得由模块声明成文本块——但正文
+取自 `echo_team_mcp::prompts::TEMPLATES`，同一个常量，不是另一份副本。
 
 ## 工具
 
@@ -38,8 +47,8 @@ EchoTeam 频道模块（EchoAgent 模块，**独立仓库交付**）：模块 id
 | `team_send_message` | 以 Agent 身份发消息（`reply_to` 可指定回复对象） |
 | `team_wait_events` | 等事件：被 @、单聊、旁听消息、取消、审批结果 |
 
-工具名在 Core 侧就是上面这些（模块直接声明，不带 `mcp__` 前缀）；第三方宿主
-通过 `echoteam-mcp` 连时，名字取决于它自己的 `servers[].name` 配置。
+工具名由 `agent-module-mcp` 按配置拼：`mcp__<servers[].name>__<工具名>`。
+下面的例子用 `team` 作 server 名，工具就叫 `mcp__team__team_whoami`。
 
 ## 提示词
 
@@ -51,7 +60,29 @@ EchoTeam 频道模块（EchoAgent 模块，**独立仓库交付**）：模块 id
 | `channel_context` | 读历史的取舍（默认 30 条、靠 `next_before_seq` 决定要不要继续翻） |
 | `mentioning` | 怎么正确 @ 人（`@username`，不是显示名或 id） |
 
-## 配置：不在 `modules.toml` 里
+## 接入
+
+### 1. 让 Core 连上 MCP server
+
+在 `modules.toml` 的 `echo-agent.mcp` 那一条下加一个 server：
+
+```toml
+[[module]]
+id = "echo-agent.mcp"
+kind = "stdio"
+command = "/home/me/.local/libexec/echo-agent-core/modules/agent-module-mcp/agent-module-mcp"
+enabled = true
+
+[module.config]
+# …这条下面加：
+[[module.config.servers]]
+name = "team"
+command = "/home/me/.local/libexec/echo-agent-core/modules/agent-module-echo-team/echo-team-mcp"
+```
+
+`name` 决定工具前缀（`team` → `mcp__team__team_whoami`）。
+
+### 2. 装模块（面板卡片）
 
 ```toml
 [[module]]
@@ -62,19 +93,36 @@ command = "/home/me/.local/libexec/echo-agent-core/modules/agent-module-echo-tea
 enabled = true
 ```
 
-`modules.toml` **只留"跑不跑、跑哪个命令"**。地址与令牌在：
+**不要在 `[module.config]` 里写地址或令牌**——那份配置会进模块清单接口与日志
+排查面。
 
-```
-~/.config/echoteam/agent.json      （0600，模块自己写，面板卡片编辑）
+### 3. 装卡片 bundle
+
+```bash
+cd panel-ui && npm install && npm run build
+mkdir -p ~/.local/libexec/echo-agent-panel/panel-extensions/echo-agent.echo-team
+cp dist/index.js ~/.local/libexec/echo-agent-panel/panel-extensions/echo-agent.echo-team/
 ```
 
-三个理由：
+### 4. 重启 Core，然后在卡片里填地址与令牌
+
+重启是给 `modules.toml` 的改动用的。之后**改地址/令牌都不用重启**：卡片写文件
+→ `echo-team-mcp` 一秒内发现 → 重连。
+
+## 配置：一个文件，两个进程读
+
+```text
+~/.config/echoteam/agent.json      （0600）设置，模块写、MCP 读
+~/.config/echoteam/status.json     （0600）状态，MCP 写、模块读
+```
+
+三个理由不把它放进 `modules.toml`：
 
 1. **凭证**。`[module.config]` 会进模块清单接口与日志排查面，放令牌等于主动泄漏。
 2. **变更频率**。改 `modules.toml` 要重启 Core；换 Team 地址应该是点两下的事。
 3. **真值唯一**。两处都写，面板改的和文件里写的迟早打架。
 
-环境变量可以覆盖（容器 / CI 用），但**只读**——保存永远只写上面那个文件：
+环境变量可以覆盖（容器 / CI / 第三方宿主），**但只读**——保存永远只写文件：
 
 | 变量 | 说明 |
 |---|---|
@@ -82,28 +130,33 @@ enabled = true
 | `ECHOTEAM_AGENT_TOKEN` | Agent 令牌 |
 | `ECHOTEAM_QUERY_TIMEOUT_SECS` | 单次查询等待上限（缺省 20） |
 | `ECHOTEAM_WAIT_SECS` | `team_wait_events` 缺省等待（缺省 30） |
-| `ECHOTEAM_MAX_WAIT_SECS` | `team_wait_events` 上限（缺省 120） |
+| `ECHOTEAM_MAX_WAIT_SECS` | 上限（缺省 120） |
+| `ECHOTEAM_LOG` | MCP server 日志级别 |
 
 ## 面板卡片
 
 侧边栏出现一张「EchoTeam」卡片：服务端地址、Agent 令牌、「保存并连接」、
-「刷新状态」。保存后**立即生效，不用重启 Core**——WS 连接归模块自己管，配置
-一变就整代重建会话。
+「刷新状态」。保存后**不用重启 Core**：卡片写文件 → `echo-team-mcp` 一秒内
+发现（mtime 轮询）→ 重连 → 状态文件跟上 → 卡片显示「已连接」。
 
-两个设计细节：
+三个设计细节：
 
 - **令牌从不回传明文**。卡片里能看到的是 `atk_12…cdef` 这样的遮罩 + `has_token`
   布尔。把凭证再吐回浏览器等于把它写进 DevTools 历史。
-- **`connected` 是真的能问到身份**，不是"进程里有个会话对象"。MCP 会话在 Team
-  连不上时照样建得起来（工具表是静态的），拿它当连接状态会让面板在服务器宕机
-  时显示「已连接」。
+- **`connected` 来自 `echo-team-mcp` 的心跳**，不是"面板觉得应该连上了"。心跳
+  超过 10 秒没更新就当作"没在运行"——服务器崩了、进程也没了的时候，面板不会
+  拿着最后一条"已连接"骗人。
+- **地址不匹配的旧状态视为未知**。用户刚把地址从 A 改成 B，那份关于 A 的"已
+  连接"是过时信息，不能拿来显示。
 
 ## 编译与安装
 
 ```bash
-cargo build --release -p agent-module-echo-team
-install -Dm755 target/release/agent-module-echo-team \
-  ~/.local/libexec/echo-agent-core/modules/agent-module-echo-team/agent-module-echo-team
+cargo build --release -p echo-team-mcp -p agent-module-echo-team
+
+DEST=~/.local/libexec/echo-agent-core/modules/agent-module-echo-team
+install -Dm755 target/release/echo-team-mcp            "$DEST/echo-team-mcp"
+install -Dm755 target/release/agent-module-echo-team   "$DEST/agent-module-echo-team"
 
 # 面板 UI（可选：不做这一步就没有侧边栏卡片，其余功能不受影响）
 cd panel-ui && npm install && npm run build
@@ -120,17 +173,19 @@ cp dist/index.js ~/.local/libexec/echo-agent-panel/panel-extensions/echo-agent.e
 # ① 模块协议层：不起 Team，验握手、贡献清单、未配置时的错误措辞
 python3 scripts/module-smoke.py ./target/debug/agent-module-echo-team
 
-# ② 模块端到端：需要另有一个 Team 在 127.0.0.1:8799（临时数据目录 + demo agent）
-python3 scripts/module-e2e.py ./target/debug/agent-module-echo-team
+# ② 两个进程的协作：模块写设置 → MCP 自己发现 → 模块读状态
+python3 scripts/module-e2e.py ./target/debug/agent-module-echo-team ./target/debug/echo-team-mcp
 
-# ③ MCP server 自身（给第三方宿主用的那一侧）
-python3 scripts/mcp-smoke.py ./target/debug/echoteam-mcp
-python3 scripts/mcp-e2e.py ./target/debug/echoteam-mcp
+# ③ MCP server 自身（含热重载与状态文件）
+python3 scripts/mcp-smoke.py ./target/debug/echo-team-mcp
+python3 scripts/mcp-e2e.py ./target/debug/echo-team-mcp
 ```
 
-`module-e2e.py` 走的是完整链路：模块协议 → 进程内 MCP → WS → Team，包括用
-面板命令域写入真实令牌、六个工具各跑一遍、`@echo` 后确认 `team_wait_events`
-收到任务。
+②③ 需要另有一个 Team 在 `127.0.0.1:8799`（临时数据目录 + demo agent）。
+
+`mcp-e2e.py` 里有一段专门验热重载：先写一个连不上的地址，进程起来后再改文件，
+不重启进程，确认它自己换到新地址并连上。`module-e2e.py` 验两个进程的配合：
+模块 `set` 写文件 → MCP 发现 → 状态文件变成"已连接" → 模块 `get` 读得到。
 
 ## 依赖的上游
 
@@ -146,7 +201,8 @@ python3 scripts/mcp-e2e.py ./target/debug/echoteam-mcp
 **发消息没有回执。** 服务端对 `send_message` 成功时不回帧，只在失败时回 `error`。
 工具返回的"已交给连接"不等于"已落库"。
 
-**一条连接 = 一个 Agent 身份。** 两个身份就用两个模块条目（不同 id、不同令牌）。
+**一条连接 = 一个 Agent 身份。** 两个身份就在 `echo-agent.mcp` 下配两个
+`servers` 条目（不同 `name`、不同令牌），各自指向一个 `echo-team-mcp`。
 
 **回复不是流式。** 一次发完整消息，界面上看不到"正在打字"。要流式得走
 `echoteam-agent-sdk` 那条路。

@@ -23,7 +23,13 @@ export const MODULE_ID = 'echo-agent.echo-team';
 /** 面板命令名（与模块侧 `serve::SETTINGS_METHOD` 同值）。 */
 export const SETTINGS_METHOD = 'echo-team.settings';
 
-/** 一次设置读取的结果。 */
+/**
+ * 一次设置读取的结果。
+ *
+ * `connected` / `agent` / `detail` 来自 `echo-team-mcp` 写的心跳文件
+ * （`status.json`）。模块自己不连 Team——服务端同一个 agent 只保留最后一条
+ * 连接，面板再连一条会把它踢掉。
+ */
 export interface SettingsView {
   url: string;
   token_hint: string;
@@ -31,10 +37,16 @@ export interface SettingsView {
   query_timeout_secs: number;
   wait_secs: number;
   max_wait_secs: number;
+  /** 真的注册成功了没有（不是"进程里有个对象"）。 */
   connected: boolean;
-  tool_count: number;
-  prompt_count: number;
+  /** 身份摘要（`Echo（@echo）`），连上时才有。 */
+  agent: string | null;
+  /** 给人看的一句话：断开原因 / 没检测到 MCP 在跑。 */
+  detail: string;
+  /** 设置文件路径（排查时最常要的一条）。 */
   path: string;
+  /** 状态文件路径（`echo-team-mcp` 往这里写心跳）。 */
+  status_path: string;
 }
 
 /** 一次动作的结果。 */
@@ -42,8 +54,6 @@ export interface ActionResult {
   saved?: boolean;
   connected?: boolean;
   message?: string;
-  tool_count?: number;
-  prompt_count?: number;
 }
 
 /** 最近一次读到的设置。 */

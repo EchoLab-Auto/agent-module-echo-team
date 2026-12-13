@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`echoteam-mcp`（独立 MCP server）的 stdio 协议冒烟测试。
+"""`echo-team-mcp`（独立 MCP server）的 stdio 协议冒烟测试。
 
 不做完整 MCP 客户端：只按行发 JSON-RPC，验证三件事——
 1. 握手能过（宿主 5 秒超时内必须返回）；
@@ -11,10 +11,14 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
-BIN = sys.argv[1] if len(sys.argv) > 1 else "./target/debug/echoteam-mcp"
+BIN = sys.argv[1] if len(sys.argv) > 1 else "./target/debug/echo-team-mcp"
 # 指向一个关着的端口：验证"连不上也不崩、工具照常可列"
 env = dict(os.environ)
+# 用临时配置根：绝不碰用户真实的 ~/.config/echoteam
+sandbox = tempfile.mkdtemp(prefix="echo-team-mcp-smoke-")
+env["XDG_CONFIG_HOME"] = sandbox
 env["ECHOTEAM_AGENT_TOKEN"] = "atk_smoke_test"
 env["ECHOTEAM_URL"] = "ws://127.0.0.1:9/ws/agent"
 env["ECHOTEAM_LOG"] = "warn"
@@ -73,8 +77,8 @@ send(
 resp = recv()
 check("initialize 有 result", resp is not None and "result" in resp, str(resp))
 info = (resp or {}).get("result", {})
-check("serverInfo.name = echoteam-mcp",
-      info.get("serverInfo", {}).get("name") == "echoteam-mcp",
+check("serverInfo.name = echo-team-mcp",
+      info.get("serverInfo", {}).get("name") == "echo-team-mcp",
       str(info.get("serverInfo")))
 check("声明 tools 能力", "tools" in info.get("capabilities", {}), str(info.get("capabilities")))
 

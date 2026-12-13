@@ -60,13 +60,17 @@ registerPanelExtension(
     railCards() {
       // 无条件显示：模块装上但还没配令牌时，这张卡片正是用户需要看到的东西
       // （否则用户没有任何入口去填地址）。
+      //
+      // `count` 不用工具数：工具归 `agent-module-mcp` 管，模块不知道它挂了几个。
+      // 拿一个猜出来的数字显示，不如只标"连上了没有"。
+      const view = settings.value;
       return [
         {
           id: 'echo-team-connection',
           title: 'EchoTeam',
-          count: settings.value?.tool_count,
-          countTitle: '可用工具数',
-          minHeight: 220,
+          count: view?.connected ? undefined : view ? 1 : undefined,
+          countTitle: '待配置',
+          minHeight: 240,
           component: TeamConnectionCard,
         },
       ];

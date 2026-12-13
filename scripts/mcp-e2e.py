@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""端到端：`echoteam-mcp`（独立 MCP server）连真实 Team 服务端，六个工具全跑一遍。
+"""端到端：`echo-team-mcp` × 真实 Team。
 
-前提：另有一个 Team 实例在 8799（临时数据目录、开了 demo agent）。
-本脚本负责：起 MCP 子进程 → 走完身份/频道/成员/历史/发消息/等事件，
-并用 HTTP 侧（管理员身份）制造一条 @echo 的消息，验证事件真的能推过来。
+验的是这个 crate 在新的分工里的三件事：
+
+1. **它自己读设置文件**（不是环境变量）——面板卡片写的就是那份；
+2. **改完设置不用重启进程**：写文件 → 一秒多之后自己换到新地址；
+3. **它把连接状态写成 status.json**，面板卡片靠这个显示「连上了没有」。
+
+前提：另有一个 Team 在 127.0.0.1:8799（临时数据目录 + demo agent）。
 """
 
 import json
 import os
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.request
 
 BASE = "http://127.0.0.1:8799"
 WS = "ws://127.0.0.1:8799/ws/agent"
-BIN = sys.argv[1] if len(sys.argv) > 1 else "./target/debug/echoteam-mcp"
-TOKEN = open("/tmp/et-e2e/data/agent-token.txt").read().strip()
+# 一个几乎肯定连不上的地址，用来测"改设置前"的状态
+DEAD_WS = "ws://127.0.0.1:9/ws/agent"
+BIN = sys.argv[1] if len(sys.argv) > 1 else "./target/debug/echo-team-mcp"
+TOKEN = open("/tmp/et-e2e/data/agent-token.txt", encoding="utf-8").read().strip()
 
 failures = []
 
@@ -37,17 +45,41 @@ def http(path, method="GET", body=None, token=None):
             **({"Authorization": f"Bearer {token}"} if token else {}),
         },
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=20) as resp:
         raw = resp.read()
         return json.loads(raw) if raw else None
 
 
-# ── 起 MCP ──
+# ── 准备：临时配置根 + 一开始写一个连不上的地址 ──
+sandbox = tempfile.mkdtemp(prefix="echo-team-mcp-e2e-")
+settings_dir = os.path.join(sandbox, "echoteam")
+os.makedirs(settings_dir, exist_ok=True)
+settings_path = os.path.join(settings_dir, "agent.json")
+status_path = os.path.join(settings_dir, "status.json")
+
+
+def write_settings(url, token):
+    with open(settings_path, "w", encoding="utf-8") as handle:
+        json.dump(
+            {
+                "url": url,
+                "token": token,
+                "query_timeout_secs": 20,
+                "wait_secs": 5,
+                "max_wait_secs": 120,
+            },
+            handle,
+        )
+
+
+write_settings(DEAD_WS, TOKEN)
+
 env = dict(os.environ)
-env["ECHOTEAM_AGENT_TOKEN"] = TOKEN
-env["ECHOTEAM_URL"] = WS
+env["XDG_CONFIG_HOME"] = sandbox
+# 关键：**不给环境变量**。要证明它真的读了文件。
+env.pop("ECHOTEAM_URL", None)
+env.pop("ECHOTEAM_AGENT_TOKEN", None)
 env["ECHOTEAM_LOG"] = "info"
-env["ECHOTEAM_WAIT_SECS"] = "5"
 
 proc = subprocess.Popen(
     [BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -86,24 +118,50 @@ send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
 recv()
 send("notifications/initialized", {}, notify=True)
 
-# 等 MCP 内部的 WS 连上 + 注册（后台任务，最多等 8 秒）
-import time
+# ── ① 工具表不依赖配置（连不上也列得出六个） ──
+send("tools/list", {})
+resp = recv() or {}
+tools = resp.get("result", {}).get("tools", [])
+check(f"六个工具（实际 {len(tools)}）", len(tools) == 6, str([t["name"] for t in tools]))
 
-whoami = None
-for _ in range(16):
+# ── ② 连不上时给的是"人话" ──
+is_error, text = call("team_whoami")
+check("连不上时是工具错误", is_error, text[:120])
+check("错误里说明了状态", "连接" in text or "连不上" in text, text[:200])
+
+# ── ③ 状态文件：连不上也要写（面板要能看出"在跑但没通"） ──
+time.sleep(2.5)
+check("状态文件已生成", os.path.exists(status_path), status_path)
+if os.path.exists(status_path):
+    status = json.load(open(status_path, encoding="utf-8"))
+    check("状态里 connected=false", status.get("connected") is False, str(status))
+    check("状态里的 pid 是当前进程", status.get("pid") == proc.pid, str(status))
+    check("状态里带着当时用的地址", status.get("url") == DEAD_WS, str(status))
+
+# ── ④ 热重载：改文件，不重启进程 ──
+write_settings(WS, TOKEN)
+connected = False
+whoami = ""
+for _ in range(30):  # 最多等 15 秒（轮询 1s + 重连 + 注册）
+    time.sleep(0.5)
     is_error, text = call("team_whoami")
     if not is_error:
+        connected = True
         whoami = text
         break
-    time.sleep(0.5)
+check("改设置文件后自己连上了（没重启进程）", connected, whoami[:200])
+check("身份是 demo agent echo", "@echo" in whoami, whoami[:200])
+print("--- whoami ---")
+print(whoami.strip())
 
-check("team_whoami 成功（连接就绪）", whoami is not None, "一直连不上")
-if whoami:
-    check("身份是 demo agent echo", "@echo" in whoami, whoami[:200])
-    print("--- whoami ---")
-    print(whoami.strip())
+# ── ⑤ 状态文件跟着变成"已连接" ──
+time.sleep(2.5)
+status = json.load(open(status_path, encoding="utf-8"))
+check("状态里 connected=true", status.get("connected") is True, str(status))
+check("状态里带着新地址", status.get("url") == WS, str(status))
+check("状态里有身份摘要", "@echo" in str(status.get("agent", "")), str(status))
 
-# ② 频道
+# ── ⑥ 六个工具都能干活 ──
 is_error, channels = call("team_list_channels")
 check("team_list_channels 成功", not is_error, channels[:200])
 channel_id = None
@@ -112,47 +170,49 @@ for line in channels.splitlines():
         channel_id = line.split("（")[1].split("）")[0]
         break
 check("拿到频道 id", channel_id is not None, channels[:300])
-print("--- channels ---")
-print(channels.strip())
 
-# ③ 成员（要能看到 admin 与 echo 的 username，否则 @ 不出来）
 is_error, members = call("team_list_members", channel_id=channel_id)
 check("team_list_members 成功", not is_error, members[:200])
 check("成员里有 admin", "@admin" in members, members[:300])
-check("成员里有 echo 自己", "@echo" in members, members[:300])
-check("标出了 Agent 身份", "Agent" in members, members[:300])
-print("--- members ---")
-print(members.strip())
 
-# ④ 发消息（Agent 身份）
 is_error, sent = call("team_send_message", channel_id=channel_id,
-                      text="[mcp e2e] 我是通过 MCP 工具发的")
-check("team_send_message 成功", not is_error, sent)
+                      text="[mcp e2e] 热重载之后发的")
+check("team_send_message 成功", not is_error, sent[:200])
 
-# 用 HTTP 侧确认它真落库了
 admin = http("/api/auth/login", "POST", {"username": "admin", "password": "admin123"})
 admin_token = admin["token"]
 msgs = http(f"/api/channels/{channel_id}/messages?limit=20", token=admin_token)
 items = msgs["messages"] if isinstance(msgs, dict) else msgs
-found = any("[mcp e2e]" in json.dumps(m, ensure_ascii=False) for m in items)
-check("消息真的落库了（HTTP 侧可见）", found, str(items)[:300])
+check(
+    "消息真的落库（HTTP 侧可见）",
+    any("[mcp e2e]" in json.dumps(m, ensure_ascii=False) for m in items),
+    str(items)[:300],
+)
 
-# ⑤ 历史（要能读回刚发的那条，且把 sender_id 换成了 @echo）
 is_error, history = call("team_read_messages", channel_id=channel_id, limit=10)
 check("team_read_messages 成功", not is_error, history[:200])
-check("历史里能看到刚发的消息", "[mcp e2e]" in history, history[:400])
-check("发送者渲染成了 @echo", "@echo" in history, history[:400])
+check("历史里能看到刚发的", "[mcp e2e]" in history, history[:300])
+check("发送者渲染成 @echo", "@echo" in history, history[:300])
 
-# ⑥ 事件：管理员 @echo，MCP 应该推来一个 task
+# ── ⑦ 提示词（第三方宿主那一侧的能力） ──
+send("prompts/list", {})
+resp = recv() or {}
+prompts = resp.get("result", {}).get("prompts", [])
+check("三个提示词", len(prompts) == 3, str([p["name"] for p in prompts]))
+send("prompts/get", {"name": "reply_etiquette"})
+resp = recv() or {}
+messages = resp.get("result", {}).get("messages", [])
+body = "".join(m.get("content", {}).get("text", "") for m in messages)
+check("提示词正文非空", len(body) > 50, body[:120])
+
+# ── ⑧ 事件：管理员 @echo ──
 http(f"/api/channels/{channel_id}/messages", "POST",
-     {"text": "@echo 你好，这是端到端测试，请回一句"}, token=admin_token)
-
+     {"text": "@echo 你好，这是 MCP 端到端测试，请回一句"}, token=admin_token)
 is_error, event = call("team_wait_events", timeout_secs=10)
 check("team_wait_events 成功", not is_error, event[:200])
 check("收到了任务", "收到任务" in event, event[:400])
-check("任务里带指令", "@echo" in event or "端到端" in event, event[:400])
-print("--- event ---")
-print(event.strip()[:1200])
+
+check("进程未退出", proc.poll() is None, f"exit={proc.poll()}")
 
 proc.stdin.close()
 try:

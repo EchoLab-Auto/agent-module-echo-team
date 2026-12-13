@@ -10,7 +10,7 @@ description = "EchoTeam 频道模块（echo-agent.echo-team）：以 MCP 为能�
 # 能力来源：**MCP**。工具与提示词都从这边问出来，本模块不自己定义一份。
 # 进程内跑一遍 MCP（见 src/mcp_host.rs），同一个 crate 也能编成独立二进制
 # 给第三方 MCP 宿主用。
-echoteam-mcp = { path = "../echoteam-mcp" }
+echo-team-mcp = { path = "../echo-team-mcp" }
 
 # 宿主侧：模块协议（`ModuleHandler` + `serve_stdio`）。
 echo-module-sdk = { workspace = true }

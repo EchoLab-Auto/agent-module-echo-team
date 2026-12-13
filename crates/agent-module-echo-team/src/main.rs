@@ -1,4 +1,4 @@
-//! `agent-module-echo-team` —— EchoTeam 频道模块的独立产物入口。
+//! `agent-module-echo-team` —— EchoTeam 模块的独立产物入口。
 //!
 //! 宿主经 `modules.toml` 的 `kind = "stdio"` 条目拉起它：
 //!
@@ -12,24 +12,25 @@
 //! ```
 //!
 //! **配置不写在 `modules.toml` 里**：服务端地址与 Agent 令牌在
-//! `~/.config/echoteam/agent.json`（0600），由面板侧边栏卡片编辑；环境变量
-//! `ECHOTEAM_URL` / `ECHOTEAM_AGENT_TOKEN` 可以覆盖（容器/CI 场景）。
+//! `~/.config/echoteam/agent.json`（0600），由面板侧边栏卡片编辑。
 //!
 //! # 它和 MCP 的关系
 //!
-//! 工具与提示词都来自 MCP（`echoteam-mcp`），本模块在自己进程里跑一遍 MCP
-//! 把它们问出来，再转交给 Core。这样同一份 `echoteam-mcp` 既能编成独立
-//! 二进制给第三方宿主用，也能被 Core 用上，两边永远是同一批工具。
+//! 工具由 [`echo-team-mcp`] 定义，经 Core 内置的 `agent-module-mcp` 接进工具表
+//! ——本模块不碰那条链，也不自己连 Team（同一个 agent 只允许一条连接）。
 //!
-//! 而 **面板卡片是纯 MCP 给不了的那一块**——它需要"被 Core 挂载的模块"这个
-//! 身份，这正是本 crate 存在的第二个理由。
+//! 本模块负责两件 MCP 给不了的事：
+//!
+//! 1. **面板卡片**：它需要"被 Core 挂载的模块"这个身份；
+//! 2. **提示词进 Core**：`agent-module-mcp` 只转发工具，不转发 MCP 的 `prompts`。
 //!
 //! # 日志
 //!
 //! stdout 是模块协议的帧通道，日志一律走 stderr。
 
-use agent_module_echo_team::{config, serve::EchoTeamModule};
+use agent_module_echo_team::serve::EchoTeamModule;
 use echo_module_sdk::serve_stdio;
+use echo_team_mcp::config;
 
 #[tokio::main]
 async fn main() {
@@ -42,15 +43,15 @@ async fn main() {
         )
         .init();
 
-    let settings = config::load();
+    let settings = config::Config::load();
     tracing::info!(
         url = %settings.url,
         configured = settings.is_ready(),
-        path = %config::path().display(),
+        path = %config::settings_path().display(),
         "agent-module-echo-team 启动"
     );
 
-    if let Err(error) = serve_stdio(EchoTeamModule::start().await).await {
+    if let Err(error) = serve_stdio(EchoTeamModule::new()).await {
         tracing::error!(%error, "模块异常退出");
         std::process::exit(1);
     }

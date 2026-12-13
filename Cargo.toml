@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/echoteam-mcp", "crates/agent-module-echo-team"]
+members = ["crates/echo-team-mcp", "crates/agent-module-echo-team"]
 
 [workspace.package]
 version = "0.1.0"

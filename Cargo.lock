@@ -8,7 +8,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "echo-module-sdk",
- "echoteam-mcp",
+ "echo-team-mcp",
  "rmcp",
  "serde",
  "serde_json",
@@ -262,21 +262,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "echoteam-domain"
-version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/EchoTeamServer?branch=main#a3d928caa1af7be02d3387e27cfba45ae481bdcc"
-dependencies = [
- "base64 0.22.1",
- "hex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "echoteam-mcp"
+name = "echo-team-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -289,6 +275,20 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "echoteam-domain"
+version = "0.1.0"
+source = "git+https://github.com/EchoLab-Auto/EchoTeamServer?branch=main#a3d928caa1af7be02d3387e27cfba45ae481bdcc"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

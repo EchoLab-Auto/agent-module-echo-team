@@ -1,28 +1,45 @@
-//! EchoTeam 频道模块（`echo-agent.echo-team`）的实现库。
+//! EchoTeam 模块（`echo-agent.echo-team`）的实现库。
 //!
-//! 二进制入口在 `src/main.rs`，只做"读设置 + 起协议循环"；可测的部分都在这里。
+//! # 它是什么，不是什么
 //!
-//! # 三个模块的分工
-//!
-//! | 文件 | 责任 |
+//! | 是 | 不是 |
 //! |---|---|
-//! | [`config`] | 设置的真值（`~/.config/echoteam/agent.json`，0600）与环境变量覆盖 |
-//! | [`mcp_host`] | 进程内跑一遍 MCP，拿到工具与提示词，并在设置变化时整代重建 |
-//! | [`serve`] | 模块协议：把工具/提示词/面板声明交出去，把调用转给 MCP |
+//! | 面板侧边栏卡片：改地址 / 改令牌 / 看状态 | MCP client（那是 Core 内置 `agent-module-mcp` 的事） |
+//! | 设置文件的写入口 | 工具的定义者（那是 `echo-team-mcp` 的事） |
+//! | 提示词正文的搬运工 | Team 连接的所有者（`echo-team-mcp` 拥有它） |
 //!
-//! # 为什么"MCP 在进程内"
+//! # 三个进程各管一段
 //!
-//! 因为 **MCP 是能力的来源**：有哪些工具、提示词怎么写，这些都该由 MCP 那边
-//! 定义，而不是在本模块里再抄一份。同一份 `echoteam-mcp` crate 既能编成独立
-//! 二进制给 Claude Desktop 之类的宿主用，也能被本模块内嵌——两边永远一致。
+//! ```text
+//! agent-module-mcp（Core 内置的 MCP client）
+//!     │ spawn 子进程 + stdio，把工具接进工具表
+//!     ▼
+//! echo-team-mcp ──────ws──────> Team /ws/agent
+//!     │ ① 读 agent.json（每秒看 mtime）
+//!     │ ② 写 status.json（每 2 秒心跳）
+//!     ▼
+//! agent-module-echo-team（本 crate）
+//!     │ ① 写 agent.json（面板改了设置）
+//!     │ ② 读 status.json（面板显示连没连上）
+//!     │ ③ 把 echo-team-mcp 里的提示词模板交给 Core
+//!     ▼
+//! Panel 侧边栏卡片
+//! ```
 //!
-//! 而 **面板 UI 是纯 MCP 给不了的**：它需要"被 Core 挂载的模块"这个身份。
-//! 所以本 crate 的位置是：MCP 之上加一层宿主适配 + 一张配置卡片。
+//! **为什么不自己连 Team**：服务端同一个 agent 只保留最后一条连接。本模块
+//! 要是也连一条，两个客户端会互相踢——那是比"看不到状态"严重得多的问题。
+//!
+//! # 提示词为什么要经过本模块
+//!
+//! 因为 Core 的 `agent-module-mcp` 目前只转发 MCP 的工具，不转发 `prompts`
+//! （见它 `client.rs` 里那句"prompts 规范允许没有工具"的注释）。所以提示词
+//! 要进模型视野，只能由模块声明成 Text 贡献。
+//!
+//! 正文来源仍然是 `echo_team_mcp::prompts::TEMPLATES`——**同一个常量**，
+//! 不存在"给 Claude 用的那份和 Core 看到的不一样"。
 
-pub mod config;
-pub mod mcp_host;
 pub mod serve;
 
-pub use config::Settings;
-pub use mcp_host::{McpHost, Session};
+pub use echo_team_mcp::config::{mask_token, settings_path, status_path, Config};
 pub use serve::{EchoTeamModule, MODULE_ID, PANEL_UI_BUNDLE, SETTINGS_METHOD, TEXT_KEY_PREFIX};
+pub use echo_team_mcp::status::Status;

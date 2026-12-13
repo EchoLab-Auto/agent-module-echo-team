@@ -89,16 +89,19 @@ watch(
 
 onMounted(loadSettings);
 
-/** 状态行优先显示动作结果（它更新鲜），否则回落到快照里的连接状态。 */
+/**
+ * 状态行优先显示动作结果（它更新鲜），否则回落到快照里的连接状态。
+ *
+ * `connected` 来自 `echo-team-mcp` 的心跳，是"真的注册成功"，不是
+ * "面板觉得应该连上了"。
+ */
 const statusLine = computed(() => {
   if (lastAction.value?.message) return lastAction.value.message;
   const value = current.value;
   if (!value) return '';
   if (!value.has_token) return '还没配置令牌';
-  if (value.connected) {
-    return `已连接 · ${value.tool_count} 个工具 · ${value.prompt_count} 个提示词`;
-  }
-  return '已配置，但会话尚未建立';
+  if (value.connected) return `已连接 · ${value.agent ?? ''}`.trim();
+  return value.detail || '已配置，但还没连上';
 });
 
 const statusTone = computed(() => {
@@ -111,11 +114,11 @@ const statusTone = computed(() => {
   return 'team-card__status--muted';
 });
 
-/** 设置文件在哪——排查时最常需要的一条信息。 */
+/** 两个文件在哪——排查时最常需要的信息。 */
 const hint = computed(() => {
   const value = current.value;
   if (!value) return '';
-  return `设置保存在 ${value.path}`;
+  return `设置 ${value.path} · 状态 ${value.status_path}`;
 });
 
 function save(): void {

@@ -1,40 +1,34 @@
-//! 模块协议的实现：把 MCP 那边的工具与提示词交给 Core，另加一条面板命令域。
+//! 模块协议的实现：一张面板卡片 + 一份设置的读写 + 三个提示词模板。
 //!
-//! # 一份 MCP 定义，两个出口
+//! # 为什么这里没有工具贡献
 //!
-//! | 出口 | 给谁 | 形状 |
-//! |---|---|---|
-//! | `Custom{kind:"echo-agent.tool"}` | 模型 | 工具名 + JSON Schema |
-//! | `Text{key}` | 提示词装配 | 每轮读一次正文 |
-//! | `Custom{kind:"panel_ui"}` | 面板 | 侧边栏卡片（纯 MCP 宿主拿不到的东西） |
+//! 工具由 `echo-team-mcp` 定义，经 Core 内置的 `agent-module-mcp` 接进工具表。
+//! 本模块再声明一份就等于**两套工具**：同名会被去重、不同名会让模型看到重复
+//! 能力，而且两份定义迟早不同步。
 //!
-//! 前两个的内容都来自 `echoteam-mcp`（工具表 / 提示词模板）。**本模块不定义
-//! 工具名、不定义提示词正文**——它只是搬运。这样同一个 crate 编成独立 MCP
-//! server 给第三方宿主用时，看到的仍是同一批东西。
+//! 所以分工是硬的：**能力归 MCP，界面归模块**。
 //!
-//! # 为什么工具声明用常量而不是问会话
+//! # 提示词为什么在这里
 //!
-//! `contributions()` 是**同步**的（`Register` 要求结果已经就绪），而"问会话
-//! 要工具表"是异步的。两个办法：握手期缓存进内存，或者直接用 MCP server
-//! crate 里那份常量。
+//! `agent-module-mcp` 只转发工具，不转发 MCP 的 `prompts`。要让提示词进模型
+//! 视野，只能由模块声明成 Text 贡献——但正文取自 `echo_team_mcp::prompts`，
+//! 同一个常量源，不是另一份副本。
 //!
-//! 这里选后者：`echoteam_mcp::tools::all()` 就是 MCP server `tools/list` 的
-//! 返回值本身（同一份代码、同一个函数）。于是**没配上令牌时工具也照样出现在
-//! 工具表里**，调用时给一句"还没填令牌"——而不是从工具表里凭空消失（那会让
-//! 用户以为模块坏了，而且面板里连按钮都点不到）。
+//! # 面板命令域
+//!
+//! `echo-team.settings` 三个动作：`get` / `set` / `status`。读写的是
+//! `~/.config/echoteam/agent.json`（`echo-team-mcp` 读同一份），状态读的是
+//! `~/.config/echoteam/status.json`（`echo-team-mcp` 写）。
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use echo_module_sdk::echo_module_api::{
     CommandContribution, Contribution, ModuleManifestClaim, TextBlockContribution,
 };
 use echo_module_sdk::{async_trait, InvokeOutcome, InvokeRequest, ModuleHandler};
-use rmcp::model::JsonObject;
+use echo_team_mcp::config::{self, Config};
+use echo_team_mcp::status;
 use serde_json::{json, Value};
-
-use crate::config;
-use crate::mcp_host::McpHost;
 
 /// 模块 id（`modules.toml` 的 `id` 应与它一致）。
 pub const MODULE_ID: &str = "echo-agent.echo-team";
@@ -54,33 +48,23 @@ pub const PANEL_UI_BUNDLE: &str = "panel-extensions/echo-agent.echo-team/index.j
 /// 面板 UI 的契约版本（Panel 侧 `localSdkVersion()` 比对的就是它）。
 pub const PANEL_UI_SDK_VERSION: &str = "1";
 
-/// 一次"Team 通不通"的探测结果。
-struct Probe {
-    /// 能问到身份 = 通的。
-    ok: bool,
-    /// 身份首行（`我是 Echo（@echo，id=…）`），只用于面板展示。
-    agent: Option<String>,
-    /// 给人看的原因或身份全文。
-    detail: String,
-}
+/// 保存后等状态刷新多久。
+///
+/// `echo-team-mcp` 每秒轮询一次设置文件，写状态又是每 2 秒一次。所以"点保存
+/// → 看到连上没有"最快也要一秒多。这里等 2.5 秒：够走完两轮，又不至于让面板
+/// 转圈转得让人以为卡死。
+const SETTLE_BUDGET: Duration = Duration::from_millis(2500);
+/// 轮询状态的间隔。
+const SETTLE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// `set` / `status` 的重试窗口：刚重建会话时 WS 还在握手中。
-const PROBE_BUDGET: Duration = Duration::from_millis(2500);
-/// 重试间隔。250ms × 10 次以内——够 WS 握手，又不会让面板转圈太久。
-const PROBE_INTERVAL: Duration = Duration::from_millis(250);
-
-/// 模块本体。
-pub struct EchoTeamModule {
-    host: Arc<McpHost>,
-}
-
+/// 模块本体。**无状态**：所有真值都在文件里（设置 + 状态）。
+///
+/// 为什么不留内存缓存：这些文件同时被 `echo-team-mcp` 读写，缓存只会变成
+/// "谁的是最新版本"的争论。每次都读盘，代价是几百微秒，收益是没有第二份真值。
+pub struct EchoTeamModule;
 impl EchoTeamModule {
-    /// 用当前设置起模块（含第一代 MCP 会话）。
-    pub async fn start() -> Self {
-        let settings = config::load();
-        Self {
-            host: Arc::new(McpHost::start(settings).await),
-        }
+    pub fn new() -> Self {
+        Self
     }
 
     /// 面板命令域：`get` / `set` / `status`。
@@ -89,11 +73,10 @@ impl EchoTeamModule {
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("get");
-
         match action {
-            "get" => InvokeOutcome::data(self.snapshot().await),
+            "get" => InvokeOutcome::data(snapshot()),
             "set" => self.set(payload).await,
-            "status" => self.status().await,
+            "status" => InvokeOutcome::data(status_view()),
             other => InvokeOutcome::Error {
                 code: "bad_action".to_string(),
                 message: format!("未知动作「{other}」；可用：get / set / status"),
@@ -101,35 +84,9 @@ impl EchoTeamModule {
         }
     }
 
-    /// 设置 + 连接状态的快照（不回传明文令牌）。
-    async fn snapshot(&self) -> Value {
-        let settings = self.host.settings().await;
-        let session = self.host.session().await;
-        // `connected` 必须是"真的能问到身份"，不是"进程里有个会话对象"。
-        // 两者差得很远：MCP 会话在 Team 连不上时照样能建起来（工具表是静态的），
-        // 拿它当连接状态会让面板在服务器宕机时显示「已连接」。
-        let probe = self.probe(Duration::ZERO).await;
-        json!({
-            "url": settings.url,
-            // 令牌只回一个可辨认的遮罩：面板要能显示"已经配过了"，
-            // 但不能把凭证再吐回浏览器（那等于把它写进 DevTools 历史）。
-            "token_hint": mask_token(&settings.token),
-            "has_token": !settings.token.trim().is_empty(),
-            "query_timeout_secs": settings.query_timeout_secs,
-            "wait_secs": settings.wait_secs,
-            "max_wait_secs": settings.max_wait_secs,
-            "connected": probe.ok,
-            "agent": probe.agent,
-            "tool_count": session.as_ref().map(|s| s.tools.len()).unwrap_or_default(),
-            "prompt_count": session.as_ref().map(|s| s.prompts.len()).unwrap_or_default(),
-            "path": config::path().display().to_string(),
-        })
-    }
-
-    /// 保存设置并重建会话；返回这次连接的结果（成功或明确原因）。
+    /// 保存设置，然后等一次状态刷新给出结果。
     async fn set(&self, payload: &Value) -> InvokeOutcome {
-        let current = self.host.settings().await;
-        let mut next = current.clone();
+        let mut next = Config::load();
 
         if let Some(url) = payload.get("url").and_then(Value::as_str) {
             let url = url.trim();
@@ -137,7 +94,7 @@ impl EchoTeamModule {
                 next.url = url.to_string();
             }
         }
-        // 令牌单独判：空字符串意思是"不改"，要清空必须显式传 clear_token。
+        // 令牌留空 = 不改；要清空必须显式传 clear_token（见模块 README）
         if let Some(token) = payload.get("token").and_then(Value::as_str) {
             let token = token.trim();
             if !token.is_empty() {
@@ -153,7 +110,7 @@ impl EchoTeamModule {
         }
         for (key, field) in [
             ("query_timeout_secs", &mut next.query_timeout_secs),
-            ("wait_secs", &mut next.wait_secs),
+            ("wait_secs", &mut next.default_wait_secs),
             ("max_wait_secs", &mut next.max_wait_secs),
         ] {
             if let Some(value) = payload.get(key).and_then(Value::as_u64) {
@@ -163,136 +120,80 @@ impl EchoTeamModule {
             }
         }
 
-        // 先落盘再连接：连接失败时用户至少不用重新输一遍令牌。
         if let Err(error) = config::save(&next) {
             return InvokeOutcome::Error {
                 code: "save_failed".to_string(),
-                message: format!("设置写不进去（{}）：{error}", config::path().display()),
+                message: format!(
+                    "设置写不进去（{}）：{error}",
+                    config::settings_path().display()
+                ),
             };
         }
 
-        match self.host.apply(next.clone()).await {
-            Ok((tools, prompts)) => {
-                // MCP 会话建立 ≠ Team 连得上（见 `probe` 的注释），所以这里再问一次
-                // 身份。刚建连，给它两秒半的宽限。
-                let probe = self.probe(PROBE_BUDGET).await;
-                InvokeOutcome::data(json!({
-                    "saved": true,
-                    "connected": probe.ok,
-                    "tool_count": tools,
-                    "prompt_count": prompts,
-                    "message": if probe.ok {
-                        format!(
-                            "已保存并连上 {}（{} 个工具，{} 个提示词）",
-                            next.url, tools, prompts
-                        )
-                    } else {
-                        format!("设置已保存，但 Team 连不上：{}", probe.detail)
-                    },
-                }))
-            }
-            Err(error) => InvokeOutcome::data(json!({
-                "saved": true,
-                "connected": false,
-                // 连接失败不算保存失败：设置是真写进去了，用户改天网络好了就通。
-                "message": format!("设置已保存，但连不上：{error}"),
-            })),
-        }
-    }
+        // 等一下再读状态：`echo-team-mcp` 是轮询发现改动的（不是被通知），
+        // 刚写完就读必然还是旧状态。
+        let probed = self.wait_for_status(&next.url).await;
+        let (connected, message) = match probed {
+            Some(view) if view["connected"].as_bool().unwrap_or(false) => (
+                true,
+                format!("已保存并连上 {}", next.url),
+            ),
+            Some(view) => (
+                false,
+                format!(
+                    "设置已保存，但还没连上：{}",
+                    view["detail"].as_str().unwrap_or("原因未知")
+                ),
+            ),
+            None => (
+                false,
+                "设置已保存，但没检测到 echo-team-mcp 在运行（检查 modules.toml 里 \
+                 echo-agent.mcp 的 servers 条目）"
+                    .to_string(),
+            ),
+        };
 
-    /// 用现有会话问一次身份（顺带证明链路真的是通的）。
-    async fn status(&self) -> InvokeOutcome {
-        let probe = self.probe(PROBE_BUDGET).await;
+        // 保存永远算成功：设置是真写进去了，连不上是另一件事。
         InvokeOutcome::data(json!({
-            "connected": probe.ok,
-            "message": probe.detail,
+            "saved": true,
+            "connected": connected,
+            "message": message,
         }))
     }
 
-    /// 问一次 `team_whoami`，判定"Team 到底通不通"。
+    /// 在预算内等状态文件刷新成"这次的地址"。
     ///
-    /// 为什么不看 `session.is_some()`：MCP 会话在 Team 连不上时照样建得起来
-    /// （工具表是静态的）。把"有个会话对象"当成"连上了"，面板就会在服务器
-    /// 宕机时显示「已连接」——这正是这套模块最该避免的那种谎报。
-    ///
-    /// `budget` 是**重试窗口**：刚重建会话时 WS 还在握手中，第一次问大概率
-    /// 得到「正在连接」。给一点耐心，比让用户看到"连不上"然后又神奇恢复要好。
-    async fn probe(&self, budget: Duration) -> Probe {
-        let Some(session) = self.host.session().await else {
-            return Probe {
-                ok: false,
-                agent: None,
-                detail: self
-                    .host
-                    .settings()
-                    .await
-                    .missing()
-                    .unwrap_or("MCP 会话尚未建立")
-                    .to_string(),
-            };
-        };
-
-        let deadline = Instant::now() + budget;
+    /// 返回 `None` = 状态文件一直不新鲜（`echo-team-mcp` 没在跑）。
+    async fn wait_for_status(&self, url: &str) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + SETTLE_BUDGET;
         loop {
-            match session.call_tool("team_whoami", None).await {
-                Ok(result) if !result.is_error.unwrap_or(false) => {
-                    let text = render_text(&result);
-                    return Probe {
-                        ok: true,
-                        agent: first_line(&text),
-                        detail: text,
-                    };
-                }
-                Ok(result) => {
-                    let text = render_text(&result);
-                    if Instant::now() >= deadline {
-                        return Probe {
-                            ok: false,
-                            agent: None,
-                            detail: text,
-                        };
-                    }
-                }
-                Err(error) => {
-                    if Instant::now() >= deadline {
-                        return Probe {
-                            ok: false,
-                            agent: None,
-                            detail: error,
-                        };
-                    }
-                }
+            tokio::time::sleep(SETTLE_INTERVAL).await;
+            if let Some(view) = fresh_status_view(url) {
+                return Some(view);
             }
-            tokio::time::sleep(PROBE_INTERVAL).await;
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
         }
+    }
+}
+
+impl Default for EchoTeamModule {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 #[async_trait]
 impl ModuleHandler for EchoTeamModule {
     fn contributions(&self) -> Vec<Contribution> {
-        let mut contributions: Vec<Contribution> = echoteam_mcp::tools::all()
-            .into_iter()
-            .map(|tool| Contribution::Custom {
-                kind: "echo-agent.tool".to_string(),
-                name: tool.name.to_string(),
-                payload: json!({
-                    "name": tool.name,
-                    "description": tool.description.clone().unwrap_or_default(),
-                    "parameters": tool.input_schema.as_ref().clone(),
-                    // category = "module"：宿主据此把工具归到"模块提供"一类，
-                    // 与内置工具分开显示；package 用于包级启停。
-                    "category": "module",
-                    "package": MODULE_ID,
-                }),
-            })
-            .collect();
+        let mut contributions: Vec<Contribution> = Vec::new();
 
-        // 提示词 → 文本块贡献。正文在 `invoke` 里现取，装配时才读到最新一版。
-        for (order, prompt) in echoteam_mcp::prompts::TEMPLATES.iter().enumerate() {
+        // 提示词 → 文本块贡献。正文在 `invoke` 里现取（同一个常量源）。
+        for (order, template) in echo_team_mcp::prompts::TEMPLATES.iter().enumerate() {
             contributions.push(Contribution::Text(TextBlockContribution {
-                key: text_key(prompt.name),
-                label: prompt.description.to_string(),
+                key: text_key(template.name),
+                label: template.description.to_string(),
                 order: 1000 + order as i32,
             }));
         }
@@ -300,7 +201,7 @@ impl ModuleHandler for EchoTeamModule {
         // 面板命令域：设置读写 + 连接状态。
         contributions.push(Contribution::Command(CommandContribution {
             name: SETTINGS_METHOD.to_string(),
-            description: "Team 连接设置（get / set / status）".to_string(),
+            description: "EchoTeam 连接设置（get / set / status）".to_string(),
         }));
 
         // 面板 UI：纯 MCP 宿主拿不到的那一块。
@@ -327,72 +228,83 @@ impl ModuleHandler for EchoTeamModule {
 
     async fn invoke(&self, req: InvokeRequest) -> InvokeOutcome {
         let name = req.contribution.as_str();
-
         if name == SETTINGS_METHOD {
             return self.invoke_settings(&req.payload).await;
         }
         if let Some(prompt) = name.strip_prefix(TEXT_KEY_PREFIX) {
-            return self.invoke_prompt(prompt).await;
+            // 提示词正文：同一个常量源，取不到就给空串（装配不该因此失败）
+            return InvokeOutcome::ok(
+                echo_team_mcp::prompts::body(prompt).unwrap_or_default(),
+            );
         }
-        self.invoke_tool(name, &req.payload).await
+        InvokeOutcome::Error {
+            code: "unknown_contribution".to_string(),
+            message: format!("no such contribution: {name}"),
+        }
     }
 }
 
-impl EchoTeamModule {
-    /// 工具调用：参数原样交给 MCP，结果取文本块内容。
-    async fn invoke_tool(&self, name: &str, payload: &Value) -> InvokeOutcome {
-        let Some(session) = self.host.session().await else {
-            // 没配置 / 没连上：明确说原因，不要把"配置问题"伪装成"调用失败"。
-            let reason = self
-                .host
-                .settings()
-                .await
-                .missing()
-                .unwrap_or("MCP 会话尚未建立")
-                .to_string();
-            return InvokeOutcome::Error {
-                code: "not_configured".to_string(),
-                message: reason,
-            };
-        };
+// ─────────────────────────── 快照 ───────────────────────────
 
-        let arguments = match payload {
-            Value::Object(map) if !map.is_empty() => Some(map.clone()),
-            _ => None,
-        };
-        match session.call_tool(name, arguments).await {
-            Ok(result) => {
-                let text = render_text(&result);
-                if result.is_error.unwrap_or(false) {
-                    InvokeOutcome::Error {
-                        code: "tool_error".to_string(),
-                        message: text,
-                    }
-                } else {
-                    InvokeOutcome::ok(text)
-                }
-            }
-            Err(error) => InvokeOutcome::Error {
-                code: "mcp_failed".to_string(),
-                message: error,
-            },
-        }
+/// 设置 + 连接状态的快照（不回传明文令牌）。
+fn snapshot() -> Value {
+    let config = Config::load();
+    let mut view = status_view();
+    if let Some(object) = view.as_object_mut() {
+        object.insert("url".to_string(), json!(config.url));
+        // 令牌只回遮罩：面板要能显示"已经配过了"，但不能把凭证吐回浏览器
+        object.insert("token_hint".to_string(), json!(config::mask_token(&config.token)));
+        object.insert("has_token".to_string(), json!(!config.token.trim().is_empty()));
+        object.insert("query_timeout_secs".to_string(), json!(config.query_timeout_secs));
+        object.insert("wait_secs".to_string(), json!(config.default_wait_secs));
+        object.insert("max_wait_secs".to_string(), json!(config.max_wait_secs));
+        object.insert(
+            "path".to_string(),
+            json!(config::settings_path().display().to_string()),
+        );
+        object.insert(
+            "status_path".to_string(),
+            json!(status::path().display().to_string()),
+        );
     }
+    view
+}
 
-    /// 提示词正文：装配时现取，改一次模板不必重装模块。
-    async fn invoke_prompt(&self, name: &str) -> InvokeOutcome {
-        let Some(session) = self.host.session().await else {
-            // 提示词是"锦上添花"：没连上时给空文本，不要让整个提示词装配失败。
-            return InvokeOutcome::ok(String::new());
-        };
-        match session.get_prompt(name).await {
-            Ok(result) => InvokeOutcome::ok(prompt_text(&result)),
-            Err(error) => {
-                tracing::warn!(%name, %error, "提示词取用失败");
-                InvokeOutcome::ok(String::new())
-            }
-        }
+/// 连接状态视图（来自 `echo-team-mcp` 写的心跳文件）。
+fn status_view() -> Value {
+    let config = Config::load();
+    fresh_status_view(&config.url).unwrap_or_else(|| {
+        json!({
+            "connected": false,
+            "detail": mcp_not_running_reason(),
+            "agent": Value::Null,
+        })
+    })
+}
+
+/// 读一份**新鲜且属于当前地址**的状态。
+///
+/// 地址不匹配时要当作"还没连上"：用户刚把地址从 A 改成 B，`echo-team-mcp`
+/// 还没来得及重连，那份关于 A 的"已连接"是过时信息。
+fn fresh_status_view(url: &str) -> Option<Value> {
+    let status = status::read_fresh()?;
+    if status.url != url {
+        return None;
     }
+    Some(json!({
+        "connected": status.connected,
+        "agent": status.agent,
+        "detail": status.detail,
+    }))
+}
+
+/// 状态文件不新鲜时，给一句能指导动作的话。
+fn mcp_not_running_reason() -> String {
+    format!(
+        "没检测到 echo-team-mcp 在运行。在 modules.toml 的 echo-agent.mcp 下加一条 \
+         servers 条目指向它（详见本仓 README）。状态文件：{}",
+        status::path().display()
+    )
 }
 
 /// 文本块键。
@@ -400,93 +312,9 @@ pub fn text_key(prompt_name: &str) -> String {
     format!("{TEXT_KEY_PREFIX}{prompt_name}")
 }
 
-/// 取文本的第一行（`whoami` 的第一行就是身份）。
-fn first_line(text: &str) -> Option<String> {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_string)
-}
-
-/// 令牌遮罩：保留前 6 位与后 4 位，中间用省略号。
-fn mask_token(token: &str) -> String {
-    let token = token.trim();
-    if token.is_empty() {
-        return String::new();
-    }
-    let chars: Vec<char> = token.chars().collect();
-    if chars.len() <= 12 {
-        return "•".repeat(chars.len());
-    }
-    let head: String = chars[..6].iter().collect();
-    let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("{head}…{tail}")
-}
-
-/// MCP 工具结果 → 纯文本（Core 的工具结果是一段文本）。
-fn render_text(result: &rmcp::model::CallToolResult) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for block in &result.content {
-        if let Some(text) = block.as_text() {
-            parts.push(text.text.clone());
-        }
-    }
-    if parts.is_empty() {
-        // 结构化结果没有文本块时退化成 JSON，总比空字符串有用
-        match &result.structured_content {
-            Some(value) => return value.to_string(),
-            None => return String::new(),
-        }
-    }
-    parts.join("\n")
-}
-
-/// MCP 提示词结果 → 纯文本。
-fn prompt_text(result: &rmcp::model::GetPromptResult) -> String {
-    result
-        .messages
-        .iter()
-        .filter_map(|message| message.content.as_text().map(|text| text.text.clone()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// 把 JSON 参数��成 MCP 期望的 `JsonObject`（`set` 之外的地方用不到，留着给测试）。
-#[allow(dead_code)]
-fn as_object(value: &Value) -> Option<JsonObject> {
-    match value {
-        Value::Object(map) => Some(map.clone()),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn 工具名唯一且都带说明() {
-        let tools = echoteam_mcp::tools::all();
-        let mut seen = std::collections::BTreeSet::new();
-        for tool in &tools {
-            assert!(seen.insert(tool.name.to_string()), "重名：{}", tool.name);
-            assert!(
-                tool.description.as_ref().is_some_and(|d| !d.trim().is_empty()),
-                "{} 缺说明",
-                tool.name
-            );
-        }
-    }
-
-    #[test]
-    fn 令牌遮罩不泄漏原文() {
-        assert_eq!(mask_token(""), "");
-        assert_eq!(mask_token("short"), "•••••");
-        let masked = mask_token("atk_1234567890abcdef");
-        assert!(masked.starts_with("atk_12"));
-        assert!(masked.ends_with("cdef"));
-        assert!(!masked.contains("7890"), "遮罩里不该出现中段：{masked}");
-    }
 
     #[test]
     fn 文本块键带模块前缀() {
@@ -494,5 +322,41 @@ mod tests {
             text_key("reply_etiquette"),
             "echo-agent.echo-team:prompt:reply_etiquette"
         );
+    }
+
+    #[test]
+    fn 贡献清单里没有工具_工具归_mcp() {
+        let contributions = EchoTeamModule::new().contributions();
+        let tools: Vec<_> = contributions
+            .iter()
+            .filter(|c| matches!(c, Contribution::Custom { kind, .. } if kind == "echo-agent.tool"))
+            .collect();
+        assert!(
+            tools.is_empty(),
+            "工具必须由 echo-team-mcp 提供，模块再声明一份就是两套：{tools:?}"
+        );
+    }
+
+    #[test]
+    fn 贡献清单里有三条提示词与一条面板声明() {
+        let contributions = EchoTeamModule::new().contributions();
+        let texts = contributions
+            .iter()
+            .filter(|c| matches!(c, Contribution::Text(_)))
+            .count();
+        let panels = contributions
+            .iter()
+            .filter(|c| matches!(c, Contribution::Custom { kind, .. } if kind == "panel_ui"))
+            .count();
+        assert_eq!(texts, echo_team_mcp::prompts::TEMPLATES.len());
+        assert_eq!(panels, 1);
+    }
+
+    #[test]
+    fn 地址不匹配的旧状态视为未知() {
+        // 构造一个"状态属于别的地址"的场景无法直接注入（函数读文件），
+        // 但这条语义靠 `fresh_status_view` 的 `status.url != url` 保证：
+        // 这里用空地址验证"读不到新鲜状态时返回 None"。
+        assert!(fresh_status_view("ws://definitely-not-configured/ws/agent").is_none());
     }
 }

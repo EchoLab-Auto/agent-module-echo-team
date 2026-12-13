@@ -10,7 +10,12 @@
 //! 如果启动就建好队列，工具调用会把帧塞进去，等连上时这些帧早已过期（尤其是
 //! `SendMessage`——用户以为发出去了，其实是十秒前的事）。所以 `out` 与连接同生灭。
 //!
-//! **三、`QueryHistory` 是并发安全的。**
+//! **三、配置可以热改。**
+//! 面板卡片改完地址/令牌，本进程要自己发现并重连——它的父进程是
+//! `agent-module-mcp`，重启它等于重启 Core 的 MCP 层，代价太大。所以配置放在
+//! `RwLock` 里，改动经 `watch` 广播，当前会话主动断开、监督循环立刻重连。
+//!
+//! **四、`QueryHistory` 是并发安全的。**
 //! 帧协议本身没有 RPC 语义，靠 `request_id` 配对；登记等待者必须**先于**发帧，
 //! 否则响应够快时会先到、发现没人等、然后被丢掉。
 
@@ -22,7 +27,7 @@ use std::time::Duration;
 use echoteam_domain::model::{Block, Channel, Member, Message};
 use echoteam_domain::protocol::{AgentInbound, AgentOutbound};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::config::Config;
@@ -63,9 +68,8 @@ pub struct HistoryPage {
 
 /// 共享状态。
 struct Inner {
-    url: String,
-    token: String,
-    query_timeout: Duration,
+    /// 当前生效的配置（可热改，见模块文档第三条）。
+    config: RwLock<Config>,
     state: RwLock<LinkState>,
     /// 与连接同生灭的出站队列（见模块文档第二条）。
     out: RwLock<Option<mpsc::UnboundedSender<AgentInbound>>>,
@@ -77,8 +81,12 @@ struct Inner {
     seq: AtomicU64,
     /// 已请求停止（`LinkHandle::shutdown` 或句柄 drop 时置位）。
     closed: AtomicBool,
-    /// 唤醒正在退避 / 等帧的监督循环。
+    /// 唤醒正在退避 / 等帧的监督循环（终止）。
     shutdown: tokio::sync::Notify,
+    /// 配置版本号。变了 = 重连，用的是 `watch` 而不是 `Notify`——`Notify` 只在
+    /// 恰好有人等的时候生效，两次改动挨得紧会丢掉一次。`watch` 记住版本，
+    /// 后来者照样看得到"变过了"。
+    reconnect: watch::Sender<u64>,
 }
 
 /// 监督循环的停止句柄。drop = 关连接。
@@ -111,14 +119,18 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: Config) -> Self {
         let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
+        let (reconnect, _) = watch::channel(0u64);
+        let initial_state = match config.missing() {
+            // 没配置就别假装"正在连接"——那会让人以为在等网络
+            Some(reason) => LinkState::Down(reason.to_string()),
+            None => LinkState::Connecting,
+        };
         Self {
             inner: Arc::new(Inner {
-                url: config.url.clone(),
-                token: config.token.clone(),
-                query_timeout: Duration::from_secs(config.query_timeout_secs),
-                state: RwLock::new(LinkState::Connecting),
+                config: RwLock::new(config),
+                state: RwLock::new(initial_state),
                 out: RwLock::new(None),
                 pending: Mutex::new(HashMap::new()),
                 events_tx,
@@ -126,36 +138,76 @@ impl Client {
                 seq: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
                 shutdown: tokio::sync::Notify::new(),
+                reconnect,
             }),
         }
     }
 
+    /// 换一份配置并触发重连（幂等；连接字段没变就什么都不做）。
+    ///
+    /// 返回 `true` = 确实触发了重连。
+    pub async fn reconfigure(&self, config: Config) -> bool {
+        let changed = {
+            let current = self.inner.config.read().await;
+            current.link_changed(&config)
+        };
+        // 非连接字段（等待时长）也写回去：工具下一次读到的就是新值
+        *self.inner.config.write().await = config;
+        if !changed {
+            return false;
+        }
+        tracing::info!("配置已变更，重连 Team");
+        // bump 版本：当前会话与退避中的监督循环都会看到
+        let _ = self.inner.reconnect.send_modify(|version| *version += 1);
+        true
+    }
+
+    /// 当前配置的一份快照。
+    pub async fn config(&self) -> Config {
+        self.inner.config.read().await.clone()
+    }
+
     /// 启动后台监督循环（连上、收发、断了重连），立刻返回。
     ///
-    /// 返回的 [`LinkHandle`] 负责停止它。**必须持有**：drop 掉句柄就等于
-    /// 关掉连接。宿主进程里（`main.rs`）可以不管，进程退出自然结束；而
-    /// `agent-module-echo-team` 会在换设置时重建会话，旧的循环必须真的停下来
-    /// ——否则每改一次设置就多一个用旧令牌连旧地址的循环，越积越多。
+    /// 返回的 [`LinkHandle`] 负责停止它。**必须持有**：drop 掉句柄就等于关掉
+    /// 连接，而循环自己持有 `Arc<Inner>`，所以"最后一个句柄消失"这件事只能有
+    /// 一个明确载体。
     pub fn spawn(&self) -> LinkHandle {
         let inner = self.inner.clone();
         tokio::spawn(async move {
+            let mut events = inner.reconnect.subscribe();
             let mut backoff = Duration::from_secs(1);
             loop {
                 if inner.closed.load(Ordering::SeqCst) {
                     break;
                 }
-                match session(&inner).await {
-                    Ok(()) => {
-                        tracing::info!("连接已关闭，1s 后重连");
-                        backoff = Duration::from_secs(1);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "连接失败，{}s 后重连", backoff.as_secs());
+
+                let config = inner.config.read().await.clone();
+                if let Some(reason) = config.missing() {
+                    // 没配置：不进连接循环，等配置变化（别空转刷日志）
+                    *inner.state.write().await = LinkState::Down(reason.to_string());
+                    tokio::select! {
+                        _ = inner.shutdown.notified() => break,
+                        _ = events.changed() => continue,
                     }
                 }
-                // 退避期间也要能被叫醒：否则关连接要等到最长 30 秒之后
+
+                // 标记"这一版已经看过了"：否则下面 session 里的 changed() 会
+                // 因为上一次改动而立刻返回，连接白建一次。
+                events.borrow_and_update();
+                match session(&inner, &config, &mut events).await {
+                    Ok(()) => tracing::info!("连接已关闭，准备重连"),
+                    Err(error) => tracing::warn!(%error, "连接失败，{}s 后重连", backoff.as_secs()),
+                }
+
+                // 配置刚变过就立刻重连，不要等退避
+                if events.has_changed().unwrap_or(false) {
+                    events.borrow_and_update();
+                    backoff = Duration::from_millis(100);
+                }
                 tokio::select! {
                     _ = inner.shutdown.notified() => break,
+                    _ = events.changed() => backoff = Duration::from_millis(100),
                     _ = tokio::time::sleep(backoff) => {}
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -177,7 +229,7 @@ impl Client {
             LinkState::Ready(ready) => Ok(ready),
             LinkState::Connecting => Err(format!(
                 "正在连接 Team 服务端（{}），请稍后重试",
-                self.inner.url
+                self.inner.config.read().await.url
             )),
             LinkState::Down(reason) => Err(format!(
                 "与 Team 服务端的连接已断开（{reason}），正在自动重连，请稍后重试"
@@ -243,7 +295,8 @@ impl Client {
             return Err(error);
         }
 
-        match tokio::time::timeout(self.inner.query_timeout, rx).await {
+        let budget = Duration::from_secs(self.inner.config.read().await.query_timeout_secs);
+        match tokio::time::timeout(budget, rx).await {
             Ok(Ok(frame)) => Ok(frame),
             // oneshot 被丢弃 = 连接断了（收尾时清空 pending）
             Ok(Err(_)) => Err("连接已断开，查询未完成".to_string()),
@@ -251,7 +304,7 @@ impl Client {
                 self.inner.pending.lock().await.remove(&request_id);
                 Err(format!(
                     "查询超时（{}s），服务端未响应",
-                    self.inner.query_timeout.as_secs()
+                    budget.as_secs()
                 ))
             }
         }
@@ -308,10 +361,23 @@ impl Client {
 
 // ─────────────────────────── 监督循环 ───────────────────────────
 
-async fn session(inner: &Arc<Inner>) -> anyhow::Result<()> {
+async fn session(
+    inner: &Arc<Inner>,
+    config: &Config,
+    events: &mut watch::Receiver<u64>,
+) -> anyhow::Result<()> {
     *inner.state.write().await = LinkState::Connecting;
-    tracing::info!(url = %inner.url, "连接 Agent 网关");
-    let (ws, _) = tokio_tungstenite::connect_async(inner.url.as_str()).await?;
+    tracing::info!(url = %config.url, "连接 Agent 网关");
+    let (ws, _) = match tokio_tungstenite::connect_async(config.url.as_str()).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            // 连不上也要落状态：否则 `whoami` 会一直说"正在连接"，
+            // 用户看不出是自己填错了还是服务端没起。
+            *inner.state.write().await =
+                LinkState::Down(format!("连不上 {}：{error}", config.url));
+            return Err(error.into());
+        }
+    };
     let (mut sink, mut stream) = ws.split();
 
     // 首帧注册直接写 sink，不经队列：队列里的帧必须排在注册之后，
@@ -319,7 +385,7 @@ async fn session(inner: &Arc<Inner>) -> anyhow::Result<()> {
     write_frame(
         &mut sink,
         &AgentInbound::Register {
-            token: inner.token.clone(),
+            token: config.token.clone(),
             capabilities: None,
             tools: None,
         },
@@ -340,6 +406,11 @@ async fn session(inner: &Arc<Inner>) -> anyhow::Result<()> {
                 None => break Ok(()),
             },
             _ = inner.shutdown.notified() => break Ok(()),
+            // 配置变了：主动断开，让监督循环用新地址/新令牌重连
+            _ = events.changed() => {
+                tracing::info!("配置变化，断开当前连接");
+                break Ok(());
+            }
             incoming = stream.next() => match incoming {
                 Some(Ok(WsMessage::Text(text))) => handle_down(inner, text.as_str()).await,
                 Some(Ok(WsMessage::Ping(payload))) => {
