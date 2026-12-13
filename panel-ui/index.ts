@@ -8,34 +8,40 @@
 //!
 //! | 面板能力 | 这里怎么用 |
 //! |---|---|
+//! | `railCardSlots` | **必须先登记**：布局数组是渲染的唯一真源（见下） |
 //! | `railCards` | 侧边栏卡片：编辑服务端地址与 Agent 令牌 |
 //! | `hooks.acceptEvent` | 拦下本模块的命令回执，自己投影 |
 //! | `hooks.setup` | 人格/连接变化时重读设置 |
 //!
-//! # 为什么只做一张卡片
+//! # 为什么 `railCardSlots` 与 `railCards` 都要写
 //!
-//! 这个模块在面板上要解决的**只有一件事**：让"连哪台 Team、用哪个身份"能在
-//! 界面里改掉。工具、提示词、频道内容都在各自的界面里，塞进这张卡片只会
-//! 让它变成一个什么都装的小房子。
+//! 面板的边栏布局（`localStorage: echo-panel-rail-layout`）是渲染的**唯一真源**：
+//! `railCardsFor` 只渲染**已在该数组里**的 id，门控再怎么满足都没用。新扩张的
+//! 卡片靠 `rail-layout.ts` 的 `syncExtensionSlots` 补位，而它只读
+//! `railCardSlots`（`panelRailCardIds()`），**不看** `railCards()`。
+//!
+//! 所以只写 `railCards()` 的后果是：这张卡永远进不了布局、永远不渲染，
+//! 而且完全没有报错——面板看起来一切正常，只是少一张卡。这是踩过的坑。
+//!
+//! 两者的分工：`railCardSlots` 声明"我有哪些稳定的卡片 id"（布局要知道），
+//! `railCards` 每次重算"这张卡此刻长什么样"（标题、计数、组件）。
 
 import { watch } from 'vue';
-import {
-  definePanelExtension,
-  registerPanelExtension,
-  state,
-} from '@echo-agent/panel';
+import { definePanelExtension, registerPanelExtension, state } from '@echo-agent/panel';
 
 import TeamConnectionCard from './components/TeamConnectionCard.vue';
-import {
-  MODULE_ID,
-  consumeInvokeResult,
-  loadSettings,
-  settings,
-} from './echo-team-store';
+import { MODULE_ID, consumeInvokeResult, loadSettings } from './echo-team-store';
+
+/** 卡片 id（与 `railCardSlots` / `railCards` 里必须一致）。 */
+const CARD_ID = 'echo-team-connection';
 
 registerPanelExtension(
   definePanelExtension({
     id: MODULE_ID,
+
+    // ① 先登记槽位：布局靠它把卡片补进列的数组（见模块文档）
+    railCardSlots: [CARD_ID],
+
     hooks: {
       /** 本模块的命令回执自己消费（返回 false = 不进壳的通用 reducer）。 */
       acceptEvent(event) {
@@ -57,19 +63,19 @@ registerPanelExtension(
         );
       },
     },
+
+    // ② 再给定义：无条件显示。
+    //
+    // 装上但还没配令牌时，这张卡片正是用户唯一需要看到的东西——按"配置好没好"
+    // 门控等于没有任何入口去填地址。
+    //
+    // 不显示计数徽标：工具归 `agent-module-mcp` 管，模块不知道它挂了几个。拿一个
+    // 猜出来的数字装点门面，不如只让状态行说清楚"连没连上"。
     railCards() {
-      // 无条件显示：模块装上但还没配令牌时，这张卡片正是用户需要看到的东西
-      // （否则用户没有任何入口去填地址）。
-      //
-      // `count` 不用工具数：工具归 `agent-module-mcp` 管，模块不知道它挂了几个。
-      // 拿一个猜出来的数字显示，不如只标"连上了没有"。
-      const view = settings.value;
       return [
         {
-          id: 'echo-team-connection',
+          id: CARD_ID,
           title: 'EchoTeam',
-          count: view?.connected ? undefined : view ? 1 : undefined,
-          countTitle: '待配置',
           minHeight: 240,
           component: TeamConnectionCard,
         },

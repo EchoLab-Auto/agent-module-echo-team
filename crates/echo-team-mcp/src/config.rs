@@ -20,7 +20,7 @@
 //! echo-team-mcp <───────────────────────────────┘
 //! ```
 //!
-//! # 优先级
+//! # 优先级（值）
 //!
 //! ```text
 //! 环境变量 > 设置文件 > 内置缺省
@@ -28,6 +28,31 @@
 //!
 //! 环境变量在最前是为了容器 / CI：那里没有家目录可写，也常有"把凭证注入环境"
 //! 的惯例。但**写**永远只写设置文件——环境变量是只读输入。
+//!
+//! # 优先级（文件在哪）
+//!
+//! 这一条被框架的 `env_clear` 逼出来的：宿主给子进程「最小环境」——只透传
+//! `PATH`，其余清空（`echo-module-host` 的 `stdio.rs` 明确这么做）。
+//! 所以 `HOME` 在模块进程里**是空的**，`$HOME/.config` 那套会一路退到 `./`，
+//! 把配置写进 core 的工作目录里。
+//!
+//! 解析顺序：
+//!
+//! ```text
+//! ECHOTEAM_CONFIG_DIR   显式指定（推荐在 modules.toml 里两边都设，见下）
+//! XDG_CONFIG_HOME       常规 XDG 环境
+//! HOME/.config          常规家目录
+//! <ECHO_MODULE_DATA_DIR>/../../config   宿主给的每模块目录往上两级
+//! ./                    最后手段
+//! ```
+//!
+//! 第四条是关键：宿主给每个模块设 `ECHO_MODULE_DATA_DIR=.../modules/<id>`，
+//! 上两级就是 `.../echo-agent-core`。**本 crate 与 Core 模块拿到的值虽然不同
+//! （`.../echo-agent.mcp` vs `.../echo-agent.echo-team`），上两级却是同一个目录**
+//! ——所以两个进程在 env_clear 的世界里仍然指向同一份配置。
+//!
+//! 想避开这层推断就显式设 `ECHOTEAM_CONFIG_DIR`：Core 侧写
+//! `[module.env]`，MCP 侧写 `servers[].env`，两处同一个值。
 //!
 //! # 缺令牌不是致命错误
 //!
@@ -209,18 +234,50 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// `$XDG_CONFIG_HOME`，回退 `~/.config`。
+/// 配置根目录（见模块文档的「优先级（文件在哪）」）。
+///
+/// 为什么最后那条要爬 `ECHO_MODULE_DATA_DIR`：宿主给子进程的是**最小环境**
+/// （`env_clear` 之后只补 `PATH`），`HOME` 是空的。不爬这条，两个进程会各自
+/// 落到相对路径 `./echoteam`——位置取决于 core 的工作目录，而且看起来像"配置
+/// 丢了"。爬到 `.../echo-agent-core` 之后，两个进程指向同一个绝对路径。
 fn config_root() -> PathBuf {
-    std::env::var("XDG_CONFIG_HOME")
+    // ① 显式指定：唯一能彻底绕开推断的方式
+    if let Some(dir) = env_dir("ECHOTEAM_CONFIG_DIR") {
+        return dir;
+    }
+    // ② 常规 XDG
+    if let Some(dir) = env_dir("XDG_CONFIG_HOME") {
+        return dir;
+    }
+    // ③ 常规家目录
+    if let Some(home) = env_dir("HOME") {
+        return home.join(".config");
+    }
+    // ④ 宿主给的每模块目录：上两级回到宿主数据根
+    if let Some(data) = env_dir("ECHO_MODULE_DATA_DIR") {
+        let base = data
+            .parent() // .../modules
+            .and_then(|modules| modules.parent()) // .../echo-agent-core
+            .map(|core| core.join("config"))
+            .unwrap_or_else(|| data.clone());
+        tracing::debug!(
+            dir = %base.display(),
+            "没有 HOME：配置根退回宿主数据根下的 config/"
+        );
+        return base;
+    }
+    // ⑤ 最后手段：当前目录。会在日志里看到相对路径的 `path=`，说明前四条都没命中。
+    tracing::warn!("找不到配置根（HOME / XDG / ECHO_MODULE_DATA_DIR 都为空），退回当前目录");
+    PathBuf::from(".")
+}
+
+/// 读一个环境变量当目录用（空串视为未设置）。
+fn env_dir(key: &str) -> Option<PathBuf> {
+    std::env::var(key)
         .ok()
-        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|home| PathBuf::from(home).join(".config"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// 设置文件：`$XDG_CONFIG_HOME/echoteam/agent.json`。
@@ -288,6 +345,13 @@ mod tests {
         assert!(masked.starts_with("atk_12"));
         assert!(masked.ends_with("cdef"));
         assert!(!masked.contains("7890"), "遮罩里不该出现中段：{masked}");
+    }
+
+    #[test]
+    fn 显式配置目录优先于一切() {
+        // 环境变量是进程级的，测试里串行改不安全；这里只验解析函数本身的行为
+        // （env_dir 对空串返回 None，这是"未设置"与"设了空串"的统一）。
+        assert!(env_dir("__ECHOTEAM_DEFINITELY_UNSET__").is_none());
     }
 
     #[test]

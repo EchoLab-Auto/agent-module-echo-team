@@ -68,6 +68,24 @@ Panel 加载扩展是三步，每步都可能失败且各有可读原因：拉�
 
 正文加载在 `hooks.setup` 里：连接恢复、切换人格、切换 core 时各重读一次设置——可能是另一台 Team。
 
+### 卡片为什么会「不出现」
+
+这是踩过的坑，也是最容易复发的一处：**只写 `railCards()` 不够**。
+
+面板的边栏布局（`localStorage: echo-panel-rail-layout`）是渲染的**唯一真源**：
+`railCardsFor` 只渲染**已在布局数组里**的 id，门控再满足都没用。新扩张的卡片
+靠 `rail-layout.ts` 的 `syncExtensionSlots` 补位，而它只读 `railCardSlots`
+（`panelRailCardIds()`），**不看** `railCards()`。
+
+所以扩展必须两样都写：
+
+| 声明 | 给谁用 | 不写会怎样 |
+|---|---|---|
+| `railCardSlots: [id]` | 布局的补位逻辑 | 卡片永远进不了布局 → **永不渲染，且完全无报错** |
+| `railCards()` | 每次重算标题与组件 | 布局里有 id 但拿不到定义 → 渲染成空 |
+
+症状是"面板看起来一切正常，只是少一张卡"，浏览器控制台干净，Core 日志也干净。
+
 ## 边界
 
 - **不在卡片里连 Team**。它没有那个能力，也不该有（同一个 agent 只保留一条连接）。
