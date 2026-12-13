@@ -211,5 +211,19 @@ python3 scripts/mcp-e2e.py ./target/debug/echo-team-mcp
 
 ## 详细文档
 
-[`docs/mcp-integration.md`](docs/mcp-integration.md)：接入步骤、六个工具语义、
-排障对照表、协议新增帧说明。
+[`document/`](document/index.md) 是一个 ProDoc 文档群（每个 `.md` 是画布上一个框）：
+
+| 文档 | 写什么 |
+|---|---|
+| [架构](document/architecture.md) | 三方分工、为什么模块不自己连 Team、提示词为什么要绕一道 |
+| [设置与状态文件](document/settings-store.md) | 两个单向文件、优先级、热重载、10 秒判死 |
+| [MCP server](document/mcp-server.md) | 六个工具、三个提示词、连接与重连 |
+| [Core 模块](document/module.md) | 贡献清单、面板命令域、为什么不声明工具 |
+| [面板卡片](document/panel-card.md) | 卡片结构、数据通路、状态口径、令牌遮罩 |
+| [接入与排障](document/integration.md) | 安装步骤、`modules.toml`、环境变量、对照表 |
+
+改了文档先跑一遍结构自查（等价于 Core 的 `prodoc_check`，离线版）：
+
+```bash
+python3 scripts/prodoc-check.py
+```
