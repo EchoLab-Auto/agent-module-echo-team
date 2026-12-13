@@ -23,7 +23,7 @@ echoteam-domain = { git = "https://github.com/EchoLab-Auto/EchoTeamServer", bran
 
 # 框架：模块协议的服务端侧（`ModuleHandler` + `serve_stdio`）。
 # 与 Core 同一个 tag，避免同一进程里出现两份框架类型。
-echo-module-sdk = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.19.4" }
+echo-module-sdk = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.20.0" }
 
 # MCP 服务端侧：`ServerHandler` + `serve(stdio)`。
 # 与 Core 的 `agent-module-mcp` 用同一版本，免得两侧对同一份规范的理解分叉。

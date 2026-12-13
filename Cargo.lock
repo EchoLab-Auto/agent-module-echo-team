@@ -240,8 +240,8 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "echo-module-api"
-version = "0.19.4"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.19.4#556a7206c6ab49ccd4b0ad28d0f42020aff2aec7"
+version = "0.20.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.20.0#a050107b577f032ebb5701d869dccd59118146c0"
 dependencies = [
  "serde",
  "serde_json",
@@ -249,8 +249,8 @@ dependencies = [
 
 [[package]]
 name = "echo-module-sdk"
-version = "0.19.4"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.19.4#556a7206c6ab49ccd4b0ad28d0f42020aff2aec7"
+version = "0.20.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.20.0#a050107b577f032ebb5701d869dccd59118146c0"
 dependencies = [
  "async-trait",
  "echo-module-api",
