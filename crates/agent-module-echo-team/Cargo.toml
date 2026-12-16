@@ -15,6 +15,10 @@ echo-team-mcp = { path = "../echo-team-mcp" }
 # 宿主侧：模块协议（`ModuleHandler` + `serve_stdio`）。
 echo-module-sdk = { workspace = true }
 
+# Team 的线协议类型（`AgentTask` / `AgentOutbound` / `TriggerKind`）：
+# 实例泵把收到的 Task 转成 `core_api.submit_input` 的 `IncomingMessage`。
+echoteam-domain = { workspace = true }
+
 rmcp = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

@@ -121,10 +121,66 @@ pub fn all() -> Vec<Tool> {
     ]
 }
 
+/// 实例工具声明（`echo_defs::capability::ToolDecl` 的 JSON 形状）——给 Core 的
+/// `echo-agent.instance` 贡献用。
+///
+/// 与 MCP 的 [`all`] **同源**：同一份 name / description / schema，不另写一份
+/// （两份定义迟早漂移，而漂移的表现是"同一个工具，MCP 宿主说能用、Core 里报错"）。
+///
+/// # 为什么少一个工具
+///
+/// `team_wait_events` **不在**实例工具里。Core 的实例路径是 **hook 驱动**：
+/// 收到 `AgentOutbound::Task` 就 `core_api.submit_input` 起一轮 turn，事件队列
+/// 由模块自己的泵消费。再把 `team_wait_events` 给模型，它会从这里的分发口径
+/// 里"抢"队列里的 Task 去当文本读——两条消费路径互为竞态（同一事件只能被一个
+/// 消费者拿到）。MCP（第三方宿主）那条路没有 hook，等待工具照旧。
+pub fn instance_decls(package: &str) -> Vec<serde_json::Value> {
+    all()
+        .into_iter()
+        .filter(|tool| tool.name.as_ref() != "team_wait_events")
+        .map(|tool| {
+            let name = tool.name.to_string();
+            json!({
+                "name": name,
+                "description": tool.description.as_deref().unwrap_or(""),
+                "parameters": tool.input_schema.as_ref(),
+                "category": "module",
+                "package": package,
+                // 成功调用即产生频道里一条可见消息——只有发消息这一个工具
+                "visible_reply": name == "team_send_message",
+            })
+        })
+        .collect()
+}
+
 /// `json!` 的对象 → rmcp 要的 `Arc<JsonObject>`。
 ///
 /// `json!` 在编译期就决定了形状是对象，所以这里的回退分支只是为了让返回类型
 /// 成立，运行期不会走到。
 fn schema(value: serde_json::Value) -> Arc<JsonObject> {
     Arc::new(value.as_object().cloned().unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_decls_exclude_wait_events_and_mark_visible_reply() {
+        let decls = instance_decls("echo-agent.echo-team");
+        assert_eq!(decls.len(), 5, "实例工具 5 个（wait_events 不进实例侧）");
+        assert!(decls.iter().all(|d| d["name"] != "team_wait_events"));
+        let send = decls
+            .iter()
+            .find(|d| d["name"] == "team_send_message")
+            .expect("send tool");
+        assert_eq!(send["visible_reply"], true);
+        assert_eq!(send["package"], "echo-agent.echo-team");
+        assert!(send["parameters"]["properties"]["channel_id"].is_object());
+        let whoami = decls
+            .iter()
+            .find(|d| d["name"] == "team_whoami")
+            .expect("whoami tool");
+        assert_eq!(whoami["visible_reply"], false);
+    }
 }

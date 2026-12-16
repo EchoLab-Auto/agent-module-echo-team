@@ -9,6 +9,7 @@ dependencies = [
  "anyhow",
  "echo-module-sdk",
  "echo-team-mcp",
+ "echoteam-domain",
  "rmcp",
  "serde",
  "serde_json",

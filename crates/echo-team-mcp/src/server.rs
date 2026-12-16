@@ -101,27 +101,61 @@ impl ServerHandler for TeamServer {
         let name = request.name.as_ref().to_string();
         let args = request.arguments;
 
-        let outcome = match name.as_str() {
-            "team_whoami" => self.whoami().await,
-            "team_list_channels" => self.list_channels().await,
-            "team_list_members" => self.list_members(&args).await,
-            "team_read_messages" => self.read_messages(&args).await,
-            "team_send_message" => self.send_message(&args).await,
-            "team_wait_events" => self.wait_events(&args).await,
-            other => {
-                // 唯一走协议错误的路径：名字都不认识，没法路由
-                return Err(McpError::invalid_params(
-                    format!("未知工具「{other}」；可用：team_whoami / team_list_channels / team_list_members / team_read_messages / team_send_message / team_wait_events"),
-                    None,
-                ));
-            }
-        };
+        if !TeamServer::tool_exists(&name) {
+            // 唯一走协议错误的路径：名字都不认识，没法路由
+            return Err(McpError::invalid_params(
+                format!("未知工具「{name}」；可用：team_whoami / team_list_channels / team_list_members / team_read_messages / team_send_message / team_wait_events"),
+                None,
+            ));
+        }
 
+        let outcome = self.invoke_tool(&name, &args).await;
         let result = match outcome {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
         };
         Ok(CallToolResponse::Complete(result))
+    }
+}
+
+// ─────────────────────────── 工具调用的唯一实现 ───────────────────────────
+
+impl TeamServer {
+    /// 这个工具名认不认识。
+    pub fn tool_exists(name: &str) -> bool {
+        matches!(
+            name,
+            "team_whoami"
+                | "team_list_channels"
+                | "team_list_members"
+                | "team_read_messages"
+                | "team_send_message"
+                | "team_wait_events"
+        )
+    }
+
+    /// 执行一个工具。
+    ///
+    /// **唯一实现**：MCP 的 `call_tool`（第三方宿主）与 Core 的实例工具入口
+    /// （`invoke_custom`，见 `agent-module-echo-team`）都走这里。写两份的话，
+    /// 漂移的表现是"同一个工具，MCP 宿主说能用、Core 里报错"——而两边看不出
+    /// 差异在哪。
+    ///
+    /// 错误一律是工具级 `Err(String)`（不是协议错误）：模型看见的是原因本身。
+    pub async fn invoke_tool(
+        &self,
+        name: &str,
+        args: &Option<JsonObject>,
+    ) -> Result<String, String> {
+        match name {
+            "team_whoami" => self.whoami().await,
+            "team_list_channels" => self.list_channels().await,
+            "team_list_members" => self.list_members(args).await,
+            "team_read_messages" => self.read_messages(args).await,
+            "team_send_message" => self.send_message(args).await,
+            "team_wait_events" => self.wait_events(args).await,
+            other => Err(format!("未知工具「{other}」")),
+        }
     }
 }
 

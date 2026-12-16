@@ -54,6 +54,19 @@ pub const TEMPLATES: &[Template] = &[
                username 用 team_list_members 查。\n\
                @ 一个 Agent 会真的把它唤醒并消耗它一轮推理，所以只在确实需要它回答时才 @。",
     },
+    Template {
+        name: "hook_transport",
+        description: "收到 <echoteam_message_hook> 时怎么回",
+        body: "你在 EchoTeam 里收到 <echoteam_message_hook> 时，那是 Team 里有人找你（@ 了你、单聊、或你订阅的频道有新消息）。\n\
+               payload 是一个 JSON：\n\
+               - channel.group_id 是频道 id（回复时当 channel_id）\n\
+               - sender.user_id / sender.name 是发消息的人\n\
+               - metadata.message_id 是触发消息的 id（回复时填 reply_to）\n\
+               - metadata.task_id / metadata.turn_index 是任务编号与你在该频道的第几轮\n\
+               每条 hook 必须用 team_send_message 回一次（channel_id = channel.group_id，reply_to = metadata.message_id）；\n\
+               普通文本输出只是后台文本，Team 里看不到。\n\
+               需要上下文先调 team_read_messages（channel_id 用 group_id）；不要编造频道 id 或消息 id。",
+    },
 ];
 
 /// 转成 MCP 的 [`Prompt`] 列表。

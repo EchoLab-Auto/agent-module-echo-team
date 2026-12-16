@@ -20,14 +20,20 @@
 //! `~/.config/echoteam/agent.json`（`echo-team-mcp` 读同一份），状态读的是
 //! `~/.config/echoteam/status.json`（`echo-team-mcp` 写）。
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use echo_module_sdk::echo_module_api::{
     CommandContribution, Contribution, ModuleManifestClaim, TextBlockContribution,
 };
-use echo_module_sdk::{async_trait, InvokeOutcome, InvokeRequest, ModuleHandler};
+use echo_module_sdk::{
+    async_trait, HostCallError, HostClient, InvokeOutcome, InvokeRequest, ModuleHandler,
+};
+use echo_team_mcp::client::{Client, LinkHandle};
+use echo_team_mcp::server::TeamServer;
 use echo_team_mcp::config::{self, Config};
 use echo_team_mcp::status;
+use echoteam_domain::protocol::{AgentOutbound, AgentTask, TriggerKind};
 use serde_json::{json, Value};
 
 /// 模块 id（`modules.toml` 的 `id` 应与它一致）。
@@ -48,6 +54,19 @@ pub const PANEL_UI_BUNDLE: &str = "panel-extensions/echo-agent.echo-team/index.j
 /// 面板 UI 的契约版本（Panel 侧 `localSdkVersion()` 比对的就是它）。
 pub const PANEL_UI_SDK_VERSION: &str = "1";
 
+// ─────────────────────────── 实例 / hook ───────────────────────────
+
+/// Core 的模块实例名（= 实例贡献的 `Custom.name`，也是 Core 寻址的 instance 名）。
+/// 与平台名同值：默认实例，不产生会话的 `@account` 后缀。
+pub const INSTANCE_NAME: &str = "echoteam";
+/// 平台标识。hook 信封 `<echoteam_message_hook>`、SessionKey.platform、
+/// 以及 `IncomingMessage.platform` 都取它。
+pub const INSTANCE_PLATFORM: &str = "echoteam";
+/// Core 的「模块实例」贡献分类。
+pub const INSTANCE_KIND: &str = "echo-agent.instance";
+/// Core 的模块实例宿主服务名（`HostCall.service`）。
+const CORE_API_SERVICE: &str = "core_api";
+
 /// 保存后等状态刷新多久。
 ///
 /// `echo-team-mcp` 每秒轮询一次设置文件，写状态又是每 2 秒一次。所以"点保存
@@ -57,14 +76,31 @@ const SETTLE_BUDGET: Duration = Duration::from_millis(2500);
 /// 轮询状态的间隔。
 const SETTLE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// 模块本体。**无状态**：所有真值都在文件里（设置 + 状态）。
+/// 模块本体。
 ///
-/// 为什么不留内存缓存：这些文件同时被 `echo-team-mcp` 读写，缓存只会变成
-/// "谁的是最新版本"的争论。每次都读盘，代价是几百微秒，收益是没有第二份真值。
-pub struct EchoTeamModule;
+/// **设置仍然无状态**：设置/状态文件照旧每次读盘（它们是和 `echo-team-mcp`
+/// 共享的真值）。本轮新增的是**与 Team 的连接**：从 Core 的「MCP 工具」那条
+/// 路换成「模块实例 + hook」之后，连接和 `core_api.submit_input` 的调用方必须
+/// 在同一进程里（`submit_input` 只认注册了实例贡献的模块进程）。
+///
+/// *连接* 只此一份（同一个 agent 服务端只保留最后一条连接）；`echo-team-mcp`
+/// 的 MCP server 二进制仍在，供第三方宿主用，但不再由 `agent-module-mcp` 拉起。
+pub struct EchoTeamModule {
+    /// 与 Team 的 WebSocket 连接。
+    client: Client,
+    /// Core 的宿主服务客户端（`on_ready` 交付）。`None` = 还没握手完。
+    host: Mutex<Option<HostClient>>,
+    /// 连接监督循环的句柄——drop 即关连接，所以必须存着。
+    link: Mutex<Option<LinkHandle>>,
+}
+
 impl EchoTeamModule {
     pub fn new() -> Self {
-        Self
+        Self {
+            client: Client::new(Config::load()),
+            host: Mutex::new(None),
+            link: Mutex::new(None),
+        }
     }
 
     /// 面板命令域：`get` / `set` / `status`。
@@ -215,7 +251,27 @@ impl ModuleHandler for EchoTeamModule {
             }),
         });
 
+        // 模块实例：Core 的 hook 入口（`core_api.submit_input`）只认注册了
+        // 实例贡献的模块进程。不给这条贡献，模块再能连 Team 也起不了 turn。
+        contributions.push(instance_contribution());
+
         contributions
+    }
+
+    async fn on_ready(&self, host: HostClient) {
+        if let Ok(mut slot) = self.host.lock() {
+            *slot = Some(host.clone());
+        }
+        // 连接：启动后台监督循环（连不上会退避重连，不阻塞握手）。
+        if let Ok(mut slot) = self.link.lock() {
+            *slot = Some(self.client.spawn());
+        }
+        // 面板改了设置（agent.json）→ 自己发现并重连
+        echo_team_mcp::runtime::watch_config(self.client.clone());
+        // 状态心跳（面板卡片读它）——以前是 echo-team-mcp 写的，现在归本进程
+        echo_team_mcp::runtime::publish_status(self.client.clone());
+        // 入站泵：Team 的 AgentTask → core_api.submit_input → AgentMessageHook
+        spawn_inbound_pump(self.client.clone(), host);
     }
 
     fn manifest_claim(&self) -> Option<ModuleManifestClaim> {
@@ -237,11 +293,198 @@ impl ModuleHandler for EchoTeamModule {
                 echo_team_mcp::prompts::body(prompt).unwrap_or_default(),
             );
         }
+        // 实例 op：Core 以 `<instance>:<op>` 寻址（`custom` 是统一入口，
+        // 工具调用和生命周期 op 都从这里进来）。
+        if let Some(op) = instance_op(name) {
+            return self.invoke_instance(op, &req.payload).await;
+        }
         InvokeOutcome::Error {
             code: "unknown_contribution".to_string(),
             message: format!("no such contribution: {name}"),
         }
     }
+}
+
+/// `<instance>:<op>` 里的 `<op>`；不是本实例的贡献就返回 `None`。
+fn instance_op(contribution: &str) -> Option<&str> {
+    contribution
+        .strip_prefix(INSTANCE_NAME)
+        .and_then(|rest| rest.strip_prefix(':'))
+}
+
+/// 模块实例贡献：Core 侧据此把本模块注册成一个「平台实例」——
+/// 有了它才有 inbound 队列、才能 `core_api.submit_input` 起 turn。
+///
+/// `tools` 来自 `echo_team_mcp::tools::instance_decls`（与 MCP 同一份 schema）。
+/// `package` 用模块 id `echo-agent.echo-team`：persona 的 `enabled_modules`
+/// 白名单里有它（Alice / EchoCode / base 都写了这条），换成
+/// `echo-agent.instance.echoteam` 反而没人列 → 会被模块门控摘掉工具。
+fn instance_contribution() -> Contribution {
+    Contribution::Custom {
+        kind: INSTANCE_KIND.to_string(),
+        name: INSTANCE_NAME.to_string(),
+        payload: json!({
+            "name": INSTANCE_NAME,
+            "platform": INSTANCE_PLATFORM,
+            "display_name": "EchoTeam",
+            // 归属人格：Core 在 `[instances.<platform>.instances]` 里找不到
+            // 这个实例名时按它归属（`InstanceContribution.persona`）。
+            // 不写的话会落到「平台默认人格」（当前是 alix）——那不是我们要的。
+            "persona": "Alice",
+            "tools": echo_team_mcp::tools::instance_decls(MODULE_ID),
+        }),
+    }
+}
+
+impl EchoTeamModule {
+    /// 实例 op：`start` / `stop` 是 Core 的生命周期调用（连接常驻，回 ok 即可），
+    /// `custom` 是统一入口——工具调用（`method` = 工具名）与将来的管理面方法
+    /// 都从这里进。
+    async fn invoke_instance(&self, op: &str, payload: &Value) -> InvokeOutcome {
+        match op {
+            "start" | "stop" => InvokeOutcome::data(json!({"ok": true})),
+            "custom" => {
+                let method = payload
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !TeamServer::tool_exists(method) {
+                    return InvokeOutcome::Error {
+                        code: "unknown_tool".to_string(),
+                        message: format!("未知工具「{method}」"),
+                    };
+                }
+                let args = payload.get("payload").cloned().unwrap_or(Value::Null);
+                let args = if args.is_null() {
+                    None
+                } else {
+                    args.as_object().cloned()
+                };
+                let server = TeamServer::new(self.client.clone());
+                match server.invoke_tool(method, &args).await {
+                    Ok(text) => InvokeOutcome::data(Value::String(text)),
+                    Err(message) => InvokeOutcome::Error {
+                        code: "tool_failed".to_string(),
+                        message,
+                    },
+                }
+            }
+            other => InvokeOutcome::Error {
+                code: "unknown_op".to_string(),
+                message: format!("未知实例 op「{other}」"),
+            },
+        }
+    }
+}
+
+// ─────────────────────────── 入站泵（hook） ───────────────────────────
+
+/// 盯住 Team 的下行事件：收到 `Task` 就 `core_api.submit_input` 起一轮 turn。
+///
+/// 这就是 QQ 那条 `AgentMessageHook` 路径在 EchoTeam 上的等价物：Core 的
+/// `core_api.submit_input` → 每实例串行 worker → `AgentMessageHook`。
+/// 没有这一棒，`@alice` 只会被服务端派成一个"任务"，永远没人接。
+fn spawn_inbound_pump(client: Client, host: HostClient) {
+    tokio::spawn(async move {
+        loop {
+            let event = match client.next_event(Duration::from_secs(1)).await {
+                Ok(Some(event)) => event,
+                Ok(None) => continue,
+                Err(error) => {
+                    // 事件通道关闭只发生在进程退出时；睡一下别空转。
+                    tracing::debug!(%error, "事件通道已关闭");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+            };
+            if let AgentOutbound::Task { task } = event {
+                submit_task(&client, &host, &task).await;
+            }
+        }
+    });
+}
+
+/// 把一个 `AgentTask` 通过 `core_api.submit_input` 交给 Core。
+///
+/// 反压（有界队列满）时小步退避重试：和 QQ 的 HostBridge 同一套做法。
+/// 重试耗尽只记日志——任务丢了总比把泵卡死强（下一轮触发还会来）。
+async fn submit_task(client: &Client, host: &HostClient, task: &AgentTask) {
+    let wire = task_to_wire(client, task).await;
+    let payload = json!({ "message": wire });
+    let mut backoff = Duration::from_millis(100);
+    for attempt in 0..3 {
+        match host.call(CORE_API_SERVICE, "submit_input", payload.clone()).await {
+            Ok(_) => {
+                tracing::info!(
+                    task = %task.task_id,
+                    channel = %task.channel.id,
+                    "任务已交给 Core（submit_input）"
+                );
+                return;
+            }
+            Err(HostCallError::Service { code, .. })
+                if code == "backpressure" && attempt < 2 =>
+            {
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+            Err(error) => {
+                tracing::warn!(task = %task.task_id, %error, "submit_input 失败，任务丢弃");
+                return;
+            }
+        }
+    }
+    tracing::warn!(task = %task.task_id, "submit_input 队列一直满，任务丢弃");
+}
+
+/// `AgentTask` → Core 的 `IncomingMessage` 线格式（`submit_input` 的 `message`）。
+///
+/// - `channel` 一律按 group 形态：Team 的频道（含单聊频道）都有自己的 id，
+///   `scope_id` 要能落到频道上；只给 dm 形态会让所有单聊挤进同一个空 scope_id。
+/// - `content` 用服务端给的 `task.instruction`（已含"谁在哪儿 @ 了你"与触发消息正文）。
+/// - `metadata` 带 task_id / channel_id / message_id / turn_index：
+///   模型按传输技能里说的，用它们拼 `team_send_message` 的参数。
+async fn task_to_wire(client: &Client, task: &AgentTask) -> Value {
+    let trigger = &task.trigger;
+    let sender_id = trigger.message.sender_id.clone();
+    // 把 sender_id 换成一个可读的名字（换不到就留空，不影响别的字段）。
+    let members = client
+        .request_members(Some(task.channel.id.clone()))
+        .await
+        .unwrap_or_default();
+    let sender_name = members
+        .iter()
+        .find(|m| m.id == sender_id)
+        .map(|m| m.display_name.clone())
+        .unwrap_or_default();
+    let trigger_kind = match trigger.kind {
+        TriggerKind::Mention => "mention",
+        TriggerKind::Dm => "dm",
+        TriggerKind::Proactive => "proactive",
+        TriggerKind::Manual => "manual",
+    };
+    json!({
+        "instance": INSTANCE_NAME,
+        "platform": INSTANCE_PLATFORM,
+        "user_id": sender_id,
+        "user_name": sender_name,
+        "channel": {"type": "group", "group_id": task.channel.id},
+        "group_name": task.channel.name,
+        "content": task.instruction,
+        "timestamp": trigger.message.created_at / 1000,
+        "at_me": trigger.kind == TriggerKind::Mention,
+        "metadata": {
+            "task_id": task.task_id,
+            "channel_id": task.channel.id,
+            "channel_name": task.channel.name,
+            "message_id": trigger.message.id,
+            "message_seq": trigger.message.seq,
+            "turn_index": task.turn_index,
+            "trigger_kind": trigger_kind,
+            "history_len": task.history.len(),
+            "thread_len": task.thread.len(),
+        },
+    })
 }
 
 // ─────────────────────────── 快照 ───────────────────────────
@@ -350,6 +593,32 @@ mod tests {
             .count();
         assert_eq!(texts, echo_team_mcp::prompts::TEMPLATES.len());
         assert_eq!(panels, 1);
+    }
+
+    #[test]
+    fn 实例贡献带五个工具且平台名是_echoteam() {
+        match instance_contribution() {
+            Contribution::Custom { kind, name, payload } => {
+                assert_eq!(kind, INSTANCE_KIND);
+                assert_eq!(name, INSTANCE_NAME);
+                assert_eq!(payload["platform"], INSTANCE_PLATFORM);
+                let tools = payload["tools"].as_array().expect("tools array");
+                assert_eq!(tools.len(), 5, "实例工具 5 个（wait_events 不进实例侧）");
+                assert!(
+                    tools.iter().any(|t| t["name"] == "team_send_message"),
+                    "必须有发消息工具"
+                );
+            }
+            other => panic!("实例贡献必须是 Custom：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn 实例_op_只认本实例前缀() {
+        assert_eq!(instance_op("echoteam:custom"), Some("custom"));
+        assert_eq!(instance_op("echoteam:start"), Some("start"));
+        assert_eq!(instance_op("echo-team.settings"), None);
+        assert_eq!(instance_op("echo-agent.echo-team:prompt:x"), None);
     }
 
     #[test]
