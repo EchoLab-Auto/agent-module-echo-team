@@ -17,26 +17,28 @@ link: []
 |---|---|
 | crate | `crates/echo-team-mcp` |
 | 产物 | `echo-team-mcp` 二进制 + 同名 lib |
-| 协议角色 | MCP **server**（stdio） |
+| 协议角色 | MCP **server**（stdio），给第三方 MCP 宿主 |
 | 对下 | 长连 Team 的 `/ws/agent` |
 | MCP `serverInfo.name` | `echo-team-mcp` |
-| 谁拉起它 | Core 的 `agent-module-mcp`（按 `modules.toml` 的 `servers` 条目）；或第三方 MCP 宿主 |
+| 谁拉起它 | 第三方 MCP 宿主（Claude Desktop / Cursor 等）；Core 不再拉起它 |
 
-它是**唯一的转换器**：把 Team 的 Agent API 变成 MCP 的工具与提示词。谁来连它都一样。
+Core 路线只拉起 `agent-module-echo-team`。这个 crate 的库仍被模块复用（工具 schema、
+提示词、`Client`、热重载与状态发布），二进制本身只在第三方宿主那条路线上跑。
 
 | 模块 | 责任 |
 |---|---|
 | `client.rs` | 连 Team、重连、查询配对、配置热改 |
-| `tools.rs` | 六个工具的定义（MCP `Tool`） |
-| `prompts.rs` | 三个提示词模板（MCP `Prompt`） |
-| `server.rs` | 把上面三样装成 `ServerHandler` |
+| `tools.rs` | 六个工具的定义（MCP `Tool`）；`instance_decls` 派生实例用的五个 |
+| `prompts.rs` | 四个提示词模板（MCP `Prompt`，也是 Core 文本块的正文源） |
+| `server.rs` | 把上面三样装成 `ServerHandler`；`TeamServer::invoke_tool` 与实例入口共用 |
 | `config.rs` | 设置文件 + 环境变量 |
 | `status.rs` | 状态文件读写 |
 | `runtime.rs` | 配置热重载与状态发布两个后台任务 |
 
 ## 工具与提示词
 
-对外提供六个工具与三个提示词，都由本 crate 定义。
+对外提供六个工具与四个提示词，都由本 crate 定义。Core 实例从 `instance_decls` 取
+其中五个（去掉 `team_wait_events`）。
 
 | 工具 | 用途 |
 |---|---|
@@ -45,7 +47,7 @@ link: []
 | `team_list_members` | 成员（谁是人、谁是 Agent、`username` 是什么） |
 | `team_read_messages` | 读历史，`before_seq` 往下翻页 |
 | `team_send_message` | 以 Agent 身份发消息（`reply_to` 可指定回复对象） |
-| `team_wait_events` | 等事件：被 @、单聊、旁听消息、取消、审批结果 |
+| `team_wait_events` | 等事件：被 @、单聊、旁听消息、取消、审批结果。仅独立 MCP 有 |
 
 三条实现上的取舍：
 
@@ -53,13 +55,14 @@ link: []
 - **`team_read_messages` 与 `team_list_members` 会把 id 换成人名**。多一次往返换可读性：模型看到一串 `agt_…` 判断不出"这是我自己说的还是别人说的"。
 - **发消息不假装有回执**。服务端对 `send_message` 成功时不回帧，只在失败时回 `error`。工具返回的"已交给连接"不等于"已落库"，这句话照实写进输出。
 
-### 三个提示词
+### 四个提示词
 
 | 名字 | 内容 |
 |---|---|
 | `reply_etiquette` | 在 Team 里发言的规矩（怎么回、什么时候用 `reply_to`、不确定就说不确定） |
 | `channel_context` | 读历史的取舍（默认 30 条、靠 `next_before_seq` 决定要不要继续翻） |
 | `mentioning` | 怎么正确 @ 人（`@username`，不是显示名或 id） |
+| `hook_transport` | 收到 `<echoteam_message_hook>` 时怎么回（payload 字段、用 `team_send_message` 回复、`reply_to` 取 `metadata.message_id`） |
 
 模板**一律无参数**。MCP 的提示词可以带 `arguments`，但 Core 的文本块是静态文本，装配时没有"这次调用的参数"这个概念——带参数的模板塞进去只能填死缺省值，反而更误导。需要上下文的事（翻历史、找成员）交给工具去做。
 
@@ -80,6 +83,8 @@ link: []
 
 心跳必须**立刻**回。等下次工具调用再回等于没回——服务端会认为这条连接已经死了。
 
+Core 路线里同一个 `Client` 由模块持有，在 `on_ready` 里 `spawn()` 起监督循环。
+
 ## 热改与状态发布
 
 改完设置不用重启任何东西：
@@ -96,13 +101,14 @@ agent.json 的 mtime 变了
 
 退避期间也要能被叫醒：否则"关连接"要等到最长 30 秒之后。所以退避用的是 `select!` 而不是裸 `sleep`。
 
-状态同步是同一组后台任务里的另一半：`runtime::publish_status` 每 2 秒把当前状态写进 `status.json`（`pid` / `url` / `connected` / `agent` / `detail` / 时间戳）。细节见 [设置与状态文件](./settings-store.md)。
+状态同步是同一组后台任务里的另一半：`runtime::publish_status` 每 2 秒把当前状态写进 `status.json`（`pid` / `url` / `connected` / `agent` / `detail` / 时间戳）。独立 MCP 路线里由本进程写；Core 路线里同一组函数由模块调用。细节见 [设置与状态文件](./settings-store.md)。
 
-进程正常收尾时删掉这个文件——不留一条"已连接"骗下一任读取者。
+独立 MCP 进程正常收尾时删掉这个文件——不留一条"已连接"骗下一任读取者。
 
 ## 边界
 
-- **一个进程 = 一个 Agent 身份**。多身份靠多个 `servers` 条目，各有各的令牌。
+- **一个进程 = 一个 Agent 身份**。第三方宿主多身份靠多个 `servers` 条目，各有各的令牌。
+- **不与 Core 模块同身份同时跑**。同一个 agent 只保留最后一条连接，两边会互相顶掉。
 - **不转发 MCP 的通知**。规范里的 `notifications/*` 这条实现没做，Team 的事件只能靠 `team_wait_events` 拉。
 - **读不到加密频道**。服务端没有频道密钥，查询直接返回 `encrypted_channel`。
 - **不写设置文件**。它是 `agent.json` 的读者，写入口在 Core 模块那边。

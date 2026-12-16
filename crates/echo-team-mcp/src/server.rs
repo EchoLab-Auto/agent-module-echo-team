@@ -98,10 +98,10 @@ impl ServerHandler for TeamServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let name = request.name.as_ref().to_string();
+        let name = request.name.as_ref();
         let args = request.arguments;
 
-        if !TeamServer::tool_exists(&name) {
+        if !TeamServer::tool_exists(name) {
             // 唯一走协议错误的路径：名字都不认识，没法路由
             return Err(McpError::invalid_params(
                 format!("未知工具「{name}」；可用：team_whoami / team_list_channels / team_list_members / team_read_messages / team_send_message / team_wait_events"),
@@ -109,7 +109,7 @@ impl ServerHandler for TeamServer {
             ));
         }
 
-        let outcome = self.invoke_tool(&name, &args).await;
+        let outcome = self.invoke_tool(name, &args).await;
         let result = match outcome {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
@@ -242,7 +242,7 @@ impl TeamServer {
                 member.id,
                 kind,
                 presence,
-                role_label(&member)
+                role_label(member)
             ));
         }
         out.push_str("\n要 @ 某人，直接在消息正文里写 `@username`（服务端按 username 解析）。");

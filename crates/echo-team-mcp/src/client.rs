@@ -158,7 +158,7 @@ impl Client {
         }
         tracing::info!("配置已变更，重连 Team");
         // bump 版本：当前会话与退避中的监督循环都会看到
-        let _ = self.inner.reconnect.send_modify(|version| *version += 1);
+        self.inner.reconnect.send_modify(|version| *version += 1);
         true
     }
 
@@ -437,7 +437,7 @@ async fn session(
 
 async fn write_frame(sink: &mut WsSink, frame: &AgentInbound) -> anyhow::Result<()> {
     let json = serde_json::to_string(frame)?;
-    sink.send(WsMessage::Text(json.into())).await?;
+    sink.send(WsMessage::Text(json)).await?;
     Ok(())
 }
 

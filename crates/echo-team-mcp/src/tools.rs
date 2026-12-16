@@ -137,7 +137,7 @@ pub fn all() -> Vec<Tool> {
 pub fn instance_decls(package: &str) -> Vec<serde_json::Value> {
     all()
         .into_iter()
-        .filter(|tool| tool.name.as_ref() != "team_wait_events")
+        .filter(|tool| instance_tool_allowed(tool.name.as_ref()))
         .map(|tool| {
             let name = tool.name.to_string();
             json!({
@@ -151,6 +151,11 @@ pub fn instance_decls(package: &str) -> Vec<serde_json::Value> {
             })
         })
         .collect()
+}
+
+/// hook 泵独占事件队列；独立 MCP 才能主动等待事件。
+pub fn instance_tool_allowed(name: &str) -> bool {
+    name != "team_wait_events" && crate::server::TeamServer::tool_exists(name)
 }
 
 /// `json!` 的对象 → rmcp 要的 `Arc<JsonObject>`。

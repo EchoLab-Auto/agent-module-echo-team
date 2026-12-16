@@ -1,40 +1,11 @@
 # agent-module-echo-team
 
-EchoTeam 频道相关的两件东西（**独立仓库交付**）：
+两种接入方式，**同一个 Agent 身份只选一种**。同时连接会互相挤掉。
 
-| crate / 目录 | 是什么 | 谁拉起它 |
-|---|---|---|
-| `crates/echo-team-mcp` | **MCP server**：把 Team 的 Agent API 转成 MCP 工具 + 提示词 | Core 的 `agent-module-mcp`（以及 Claude Desktop 等） |
-| `crates/agent-module-echo-team` | **Core 模块**：面板侧边栏卡片（改地址/令牌、看状态） | `modules.toml` 的 `kind = "stdio"` 条目 |
-| `panel-ui/` | 卡片的 ES bundle | Panel 运行期 `import()` |
+- Core：`agent-module-echo-team` 自己连接 `/ws/agent`，向 Core 注册 `echoteam` 实例、五个工具、提示词和面板入口。任务通过 `core_api.submit_input` 交给 Core，回复调用 `team_send_message`。
+- 第三方 MCP 宿主：启动 `echo-team-mcp`，通过 stdio 使用六个工具和提示词。不需要 Core。
 
-```text
-agent-module-mcp（Core 内置的 MCP client）
-    │ spawn 子进程 + stdio，把工具接进工具表
-    ▼
-echo-team-mcp ──────────ws──────────> Team /ws/agent
-    │ ① 读 agent.json（每秒看 mtime）
-    │ ② 写 status.json（每 2 秒心跳）
-    ▼
-agent-module-echo-team ──> Panel 侧边栏卡片
-    │ ① 写 agent.json（面板改了设置）
-    │ ② 读 status.json（显示连没连上）
-    │ ③ 把提示词模板交给 Core
-```
-
-## 为什么这么切
-
-**能力和界面分开。** 工具是"模型能做什么"，由 MCP 定义；卡片是"人怎么配置它"，
-由 Core 模块提供。合在一起要么两套工具定义，要么一个模块里塞一个 MCP client
-（Core 里已经有一个了）。
-
-**模块不连 Team。** 服务端同一个 agent 只保留最后一条连接。模块要是也连一条，
-两个客户端会互相踢——那比"看不到状态"严重得多。所以连接只有 `echo-team-mcp`
-一条，模块通过两个文件跟它协作。
-
-**提示词为什么要经过模块。** `agent-module-mcp` 目前只转发 MCP 的工具，不转发
-`prompts`。所以提示词进不了 Core 的提示词装配，得由模块声明成文本块——但正文
-取自 `echo_team_mcp::prompts::TEMPLATES`，同一个常量，不是另一份副本。
+两个入口共享工具实现。不同身份应使用不同的配置目录。
 
 ## 工具
 
@@ -47,42 +18,22 @@ agent-module-echo-team ──> Panel 侧边栏卡片
 | `team_send_message` | 以 Agent 身份发消息（`reply_to` 可指定回复对象） |
 | `team_wait_events` | 等事件：被 @、单聊、旁听消息、取消、审批结果 |
 
-工具名由 `agent-module-mcp` 按配置拼：`mcp__<servers[].name>__<工具名>`。
-下面的例子用 `team` 作 server 名，工具就叫 `mcp__team__team_whoami`。
+`team_wait_events` 仅用于独立 MCP。Core 实例由 hook 接收任务，不主动轮询。
 
 ## 提示词
 
-三个模板，作为文本块进 Core 的提示词装配（每轮现取，改模板不必重装模块）：
+四个模板作为文本块进入 Core：
 
 | 名字 | 内容 |
 |---|---|
 | `reply_etiquette` | 在 Team 里发言的规矩（怎么回、什么时候用 `reply_to`、不确定就说不确定） |
 | `channel_context` | 读历史的取舍（默认 30 条、靠 `next_before_seq` 决定要不要继续翻） |
 | `mentioning` | 怎么正确 @ 人（`@username`，不是显示名或 id） |
+| `hook_transport` | 收到 hook 后用发送工具回复触发消息 |
 
 ## 接入
 
-### 1. 让 Core 连上 MCP server
-
-在 `modules.toml` 的 `echo-agent.mcp` 那一条下加一个 server：
-
-```toml
-[[module]]
-id = "echo-agent.mcp"
-kind = "stdio"
-command = "/home/me/.local/libexec/echo-agent-core/modules/agent-module-mcp/agent-module-mcp"
-enabled = true
-
-[module.config]
-# …这条下面加：
-[[module.config.servers]]
-name = "team"
-command = "/home/me/.local/libexec/echo-agent-core/modules/agent-module-echo-team/echo-team-mcp"
-```
-
-`name` 决定工具前缀（`team` → `mcp__team__team_whoami`）。
-
-### 2. 装模块（面板卡片）
+### 1. 在 modules.toml 注册模块（从旧版本迁移时删除同身份的 MCP server 条目）
 
 ```toml
 [[module]]
@@ -96,7 +47,7 @@ enabled = true
 **不要在 `[module.config]` 里写地址或令牌**——那份配置会进模块清单接口与日志
 排查面。
 
-### 3. 装卡片 bundle
+### 2. 装卡片 bundle
 
 ```bash
 cd panel-ui && npm install && npm run build
@@ -104,17 +55,14 @@ mkdir -p ~/.local/libexec/echo-agent-panel/panel-extensions/echo-agent.echo-team
 cp dist/index.js ~/.local/libexec/echo-agent-panel/panel-extensions/echo-agent.echo-team/
 ```
 
-### 4. 重启 Core，然后在卡片里填地址与令牌
+### 3. 重启 Core，然后在卡片里填地址与令牌
 
 重启是给 `modules.toml` 的改动用的。之后**改地址/令牌都不用重启**：卡片写文件
-→ `echo-team-mcp` 一秒内发现 → 重连。
+→ 模块一秒内发现 → 重连。
 
-## 配置：一个文件，两个进程读
+## 配置
 
-```text
-~/.config/echoteam/agent.json      （0600）设置，模块写、MCP 读
-~/.config/echoteam/status.json     （0600）状态，MCP 写、模块读
-```
+`ECHOTEAM_CONFIG_DIR` 可指定配置根目录。其下 `echoteam/agent.json` 保存设置，`echoteam/status.json` 记录连接心跳。
 
 三个理由不把它放进 `modules.toml`：
 
@@ -136,14 +84,14 @@ cp dist/index.js ~/.local/libexec/echo-agent-panel/panel-extensions/echo-agent.e
 ## 面板卡片
 
 侧边栏出现一张「EchoTeam」卡片：服务端地址、Agent 令牌、「保存并连接」、
-「刷新状态」。保存后**不用重启 Core**：卡片写文件 → `echo-team-mcp` 一秒内
+「刷新状态」。保存后**不用重启 Core**：卡片写文件 → 模块一秒内
 发现（mtime 轮询）→ 重连 → 状态文件跟上 → 卡片显示「已连接」。
 
 三个设计细节：
 
 - **令牌从不回传明文**。卡片里能看到的是 `atk_12…cdef` 这样的遮罩 + `has_token`
   布尔。把凭证再吐回浏览器等于把它写进 DevTools 历史。
-- **`connected` 来自 `echo-team-mcp` 的心跳**，不是"面板觉得应该连上了"。心跳
+- **`connected` 来自模块的心跳**，不是"面板觉得应该连上了"。心跳
   超过 10 秒没更新就当作"没在运行"——服务器崩了、进程也没了的时候，面板不会
   拿着最后一条"已连接"骗人。
 - **地址不匹配的旧状态视为未知**。用户刚把地址从 A 改成 B，那份关于 A 的"已
@@ -173,19 +121,15 @@ cp dist/index.js ~/.local/libexec/echo-agent-panel/panel-extensions/echo-agent.e
 # ① 模块协议层：不起 Team，验握手、贡献清单、未配置时的错误措辞
 python3 scripts/module-smoke.py ./target/debug/agent-module-echo-team
 
-# ② 两个进程的协作：模块写设置 → MCP 自己发现 → 模块读状态
-python3 scripts/module-e2e.py ./target/debug/agent-module-echo-team ./target/debug/echo-team-mcp
+# ② 单进程实例：保存配置、验证心跳归属、发消息并查库、切换地址
+python3 scripts/module-e2e.py ./target/debug/agent-module-echo-team
 
 # ③ MCP server 自身（含热重载与状态文件）
 python3 scripts/mcp-smoke.py ./target/debug/echo-team-mcp
 python3 scripts/mcp-e2e.py ./target/debug/echo-team-mcp
 ```
 
-②③ 需要另有一个 Team 在 `127.0.0.1:8799`（临时数据目录 + demo agent）。
-
-`mcp-e2e.py` 里有一段专门验热重载：先写一个连不上的地址，进程起来后再改文件，
-不重启进程，确认它自己换到新地址并连上。`module-e2e.py` 验两个进程的配合：
-模块 `set` 写文件 → MCP 发现 → 状态文件变成"已连接" → 模块 `get` 读得到。
+两个 e2e 脚本需要单独的 demo 服务 `127.0.0.1:8799`。模块测试可用 `ET_TEST_TOKEN_FILE` 指定 demo 令牌文件。
 
 ## 依赖的上游
 
@@ -201,8 +145,8 @@ python3 scripts/mcp-e2e.py ./target/debug/echo-team-mcp
 **发消息没有回执。** 服务端对 `send_message` 成功时不回帧，只在失败时回 `error`。
 工具返回的"已交给连接"不等于"已落库"。
 
-**一条连接 = 一个 Agent 身份。** 两个身份就在 `echo-agent.mcp` 下配两个
-`servers` 条目（不同 `name`、不同令牌），各自指向一个 `echo-team-mcp`。
+**一条连接 = 一个 Agent 身份。** Core 路线多身份各起一份模块实例（不同配置目录）；
+第三方 MCP 宿主就在 `servers` 下配多条，各自指向一个 `echo-team-mcp`。
 
 **回复不是流式。** 一次发完整消息，界面上看不到"正在打字"。要流式得走
 `echoteam-agent-sdk` 那条路。
@@ -215,10 +159,10 @@ python3 scripts/mcp-e2e.py ./target/debug/echo-team-mcp
 
 | 文档 | 写什么 |
 |---|---|
-| [架构](document/architecture.md) | 三方分工、为什么模块不自己连 Team、提示词为什么要绕一道 |
+| [架构](document/architecture.md) | 两条接入路线、为什么同一个身份只走一条连接、实例 hook |
 | [设置与状态文件](document/settings-store.md) | 两个单向文件、优先级、热重载、10 秒判死 |
-| [MCP server](document/mcp-server.md) | 六个工具、三个提示词、连接与重连 |
-| [Core 模块](document/module.md) | 贡献清单、面板命令域、为什么不声明工具 |
+| [MCP server](document/mcp-server.md) | 六个工具、四个提示词、连接与重连 |
+| [Core 模块](document/module.md) | 贡献清单、实例 hook、面板命令域 |
 | [面板卡片](document/panel-card.md) | 卡片结构、数据通路、状态口径、令牌遮罩 |
 | [接入与排障](document/integration.md) | 安装步骤、`modules.toml`、环境变量、对照表 |
 

@@ -166,7 +166,7 @@ impl EchoTeamModule {
             };
         }
 
-        // 等一下再读状态：`echo-team-mcp` 是轮询发现改动的（不是被通知），
+        // 等一下再读状态：模块是轮询发现改动的（不是被通知），
         // 刚写完就读必然还是旧状态。
         let probed = self.wait_for_status(&next.url).await;
         let (connected, message) = match probed {
@@ -183,9 +183,7 @@ impl EchoTeamModule {
             ),
             None => (
                 false,
-                "设置已保存，但没检测到 echo-team-mcp 在运行（检查 modules.toml 里 \
-                 echo-agent.mcp 的 servers 条目）"
-                    .to_string(),
+                format!("设置已保存，{}", missing_status_reason()),
             ),
         };
 
@@ -348,18 +346,13 @@ impl EchoTeamModule {
                     .get("method")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if !TeamServer::tool_exists(method) {
+                if !echo_team_mcp::tools::instance_tool_allowed(method) {
                     return InvokeOutcome::Error {
                         code: "unknown_tool".to_string(),
                         message: format!("未知工具「{method}」"),
                     };
                 }
-                let args = payload.get("payload").cloned().unwrap_or(Value::Null);
-                let args = if args.is_null() {
-                    None
-                } else {
-                    args.as_object().cloned()
-                };
+                let args = payload.get("payload").and_then(Value::as_object).cloned();
                 let server = TeamServer::new(self.client.clone());
                 match server.invoke_tool(method, &args).await {
                     Ok(text) => InvokeOutcome::data(Value::String(text)),
@@ -513,13 +506,13 @@ fn snapshot() -> Value {
     view
 }
 
-/// 连接状态视图（来自 `echo-team-mcp` 写的心跳文件）。
+/// 连接状态视图（来自模块写的心跳文件）。
 fn status_view() -> Value {
     let config = Config::load();
     fresh_status_view(&config.url).unwrap_or_else(|| {
         json!({
             "connected": false,
-            "detail": mcp_not_running_reason(),
+            "detail": missing_status_reason(),
             "agent": Value::Null,
         })
     })
@@ -527,7 +520,7 @@ fn status_view() -> Value {
 
 /// 读一份**新鲜且属于当前地址**的状态。
 ///
-/// 地址不匹配时要当作"还没连上"：用户刚把地址从 A 改成 B，`echo-team-mcp`
+/// 地址不匹配时要当作"还没连上"：用户刚把地址从 A 改成 B，模块
 /// 还没来得及重连，那份关于 A 的"已连接"是过时信息。
 fn fresh_status_view(url: &str) -> Option<Value> {
     let status = status::read_fresh()?;
@@ -542,10 +535,9 @@ fn fresh_status_view(url: &str) -> Option<Value> {
 }
 
 /// 状态文件不新鲜时，给一句能指导动作的话。
-fn mcp_not_running_reason() -> String {
+fn missing_status_reason() -> String {
     format!(
-        "没检测到 echo-team-mcp 在运行。在 modules.toml 的 echo-agent.mcp 下加一条 \
-         servers 条目指向它（详见本仓 README）。状态文件：{}",
+        "暂未收到当前地址的连接状态，请检查 EchoTeam 模块日志。状态文件：{}",
         status::path().display()
     )
 }

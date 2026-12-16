@@ -1,23 +1,5 @@
 #!/usr/bin/env python3
-"""端到端：**两个进程的协作**。
-
-这是新分工的核心验证——模块不碰 Team，`echo-team-mcp` 不碰面板，两者只通过
-两个文件交换状态：
-
-```text
-agent-module-echo-team ──写──> agent.json ──读（每秒）──> echo-team-mcp
-agent-module-echo-team <──读── status.json <──写（每 2s）── echo-team-mcp
-```
-
-本脚本起两个进程，然后：
-
-1. 面板命令域 `set` 写入真实地址与令牌；
-2. 确认 `echo-team-mcp` **自己发现**了改动并连上（模块没通知它，它靠 mtime）；
-3. 确认模块能读到「已连接」（靠 status.json 心跳）；
-4. 确认工具真的能干活（走 MCP 那一侧）。
-
-前提：另有一个 Team 在 127.0.0.1:8799（临时数据目录 + demo agent）。
-"""
+"""单进程模块端到端：需要 127.0.0.1:8799 上的隔离 demo 服务。"""
 
 import json
 import os
@@ -31,10 +13,10 @@ import urllib.request
 BASE = "http://127.0.0.1:8799"
 WS = "ws://127.0.0.1:8799/ws/agent"
 MODULE_BIN = sys.argv[1] if len(sys.argv) > 1 else "./target/debug/agent-module-echo-team"
-MCP_BIN = sys.argv[2] if len(sys.argv) > 2 else "./target/debug/echo-team-mcp"
+
 MODULE_ID = "echo-agent.echo-team"
 SETTINGS_METHOD = "echo-team.settings"
-TOKEN = open("/tmp/et-e2e/data/agent-token.txt", encoding="utf-8").read().strip()
+TOKEN = open(os.environ.get("ET_TEST_TOKEN_FILE", "/tmp/et-e2e/data/agent-token.txt"), encoding="utf-8").read().strip()
 
 failures = []
 
@@ -66,54 +48,20 @@ settings_path = os.path.join(sandbox, "echoteam", "agent.json")
 status_path = os.path.join(sandbox, "echoteam", "status.json")
 
 env = dict(os.environ)
-env["XDG_CONFIG_HOME"] = sandbox
+env["ECHOTEAM_CONFIG_DIR"] = sandbox
 env.pop("ECHOTEAM_URL", None)
 env.pop("ECHOTEAM_AGENT_TOKEN", None)
 env["ECHOTEAM_LOG"] = "warn"
 env["RUST_LOG"] = "warn"
 
-# ── 起两个进程：MCP 先起（它一开始没有配置，连不上是预期的） ──
-mcp = subprocess.Popen(
-    [MCP_BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    text=True, bufsize=1, env=env,
-)
+# 只有实例持有连接
 module = subprocess.Popen(
     [MODULE_BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
 )
 
-# ── MCP 侧的极简客户端 ──
-_next_id = 0
-
-
-def mcp_send(method, params=None, notify=False):
-    global _next_id
-    msg = {"jsonrpc": "2.0", "method": method}
-    if params is not None:
-        msg["params"] = params
-    if not notify:
-        _next_id += 1
-        msg["id"] = _next_id
-    mcp.stdin.write(json.dumps(msg) + "\n")
-    mcp.stdin.flush()
-
-
-def mcp_recv():
-    line = mcp.stdout.readline()
-    return json.loads(line) if line else None
-
-
-def mcp_tool(name, **arguments):
-    mcp_send("tools/call", {"name": name, "arguments": arguments})
-    resp = mcp_recv() or {}
-    result = resp.get("result", {})
-    text = "".join(c.get("text", "") for c in result.get("content", []))
-    return result.get("isError") is True, text
-
-
-mcp_send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                        "clientInfo": {"name": "e2e", "version": "0"}})
-mcp_recv()
-mcp_send("notifications/initialized", {}, notify=True)
+def instance_tool(name, **arguments):
+    outcome = module_invoke("echoteam:custom", {"method": name, "payload": arguments})
+    return outcome.get("status") != "ok", outcome.get("result") or outcome.get("message", "")
 
 # ── 模块侧（4 字节长度前缀帧） ──
 def module_send(frame):
@@ -158,17 +106,17 @@ welcome, register, ready = module_recv(), module_recv(), module_recv()
 check("模块握手完成", all(f is not None for f in (welcome, register, ready)),
       f"{welcome},{ready}")
 
-# ── ① 初始：没配置，模块如实报"没检测到 echo-team-mcp 在跑"？不——它在跑，只是没通 ──
+# 未配置
 view = settings("get")
 check("get 有 url", "url" in view, str(view))
 check("初始没有令牌", view.get("has_token") is False, str(view))
 check("初始未连接", view.get("connected") is False, str(view))
 
-# ── ② MCP 侧此时也连不上 ──
-is_error, text = mcp_tool("team_whoami")
-check("MCP 侧初始连不上", is_error, text[:120])
+# ── ② 实例此时也连不上 ──
+is_error, text = instance_tool("team_whoami")
+check("实例初始连不上", is_error, text[:120])
 
-# ── ③ 模块写入真实配置（这一步之后 MCP 应该自己发现） ──
+# 保存配置后自动重连
 saved = settings("set", url=WS, token=TOKEN)
 check("set 保存成功", saved.get("saved") is True, str(saved))
 check("set 报告已连上", saved.get("connected") is True, str(saved))
@@ -179,20 +127,20 @@ check("设置文件已落盘", os.path.exists(settings_path), settings_path)
 mode = oct(os.stat(settings_path).st_mode & 0o777) if os.path.exists(settings_path) else "?"
 check("设置文件权限 0600", mode == "0o600", mode)
 
-# ── ④ MCP 侧自己连上了（模块没通知它，靠 mtime 轮询） ──
-is_error, whoami = mcp_tool("team_whoami")
-check("MCP 侧连上了", not is_error, whoami[:200])
+# 验证实例身份
+is_error, whoami = instance_tool("team_whoami")
+check("实例连上了", not is_error, whoami[:200])
 check("身份是 demo agent echo", "@echo" in whoami, whoami[:200])
 print("--- whoami ---")
 print(whoami.strip())
 
-# ── ⑤ 状态文件：MCP 写，模块读 ──
+# 模块自身写心跳
 time.sleep(2.5)
 check("状态文件已生成", os.path.exists(status_path), status_path)
 if os.path.exists(status_path):
     status = json.load(open(status_path, encoding="utf-8"))
     check("状态里 connected=true", status.get("connected") is True, str(status))
-    check("状态里的 pid 是 MCP 进程", status.get("pid") == mcp.pid, str(status))
+    check("状态里的 pid 是 模块进程", status.get("pid") == module.pid, str(status))
 
 view = settings("get")
 check("模块读到已连接", view.get("connected") is True, str(view))
@@ -203,8 +151,8 @@ check("模块不回传明文令牌",
 status_view = settings("status")
 check("status 动作也报已连接", status_view.get("connected") is True, str(status_view))
 
-# ── ⑥ 工具真的能干活（走 MCP 那一侧，模块不参与） ──
-is_error, channels = mcp_tool("team_list_channels")
+# 实例工具收发
+is_error, channels = instance_tool("team_list_channels")
 check("team_list_channels 成功", not is_error, channels[:200])
 channel_id = None
 for line in channels.splitlines():
@@ -213,17 +161,21 @@ for line in channels.splitlines():
         break
 check("拿到频道 id", channel_id is not None, channels[:300])
 
-is_error, sent = mcp_tool("team_send_message", channel_id=channel_id,
-                          text="[module e2e] 由模块写配置、MCP 发的消息")
+marker = f"[module e2e] {time.time_ns()}"
+is_error, sent = instance_tool("team_send_message", channel_id=channel_id, text=marker)
 check("team_send_message 成功", not is_error, sent[:200])
 
 admin = http("/api/auth/login", "POST", {"username": "admin", "password": "admin123"})
 admin_token = admin["token"]
-msgs = http(f"/api/channels/{channel_id}/messages?limit=20", token=admin_token)
-items = msgs["messages"] if isinstance(msgs, dict) else msgs
+for _ in range(30):
+    msgs = http(f"/api/channels/{channel_id}/messages?limit=20", token=admin_token)
+    items = msgs["messages"] if isinstance(msgs, dict) else msgs
+    if marker in json.dumps(items):
+        break
+    time.sleep(0.1)
 check(
-    "消息真的落库（HTTP 侧可见）",
-    any("[module e2e]" in json.dumps(m, ensure_ascii=False) for m in items),
+    "本轮消息真的落库（HTTP 侧可见）",
+    marker in json.dumps(items),
     str(items)[:300],
 )
 
@@ -232,36 +184,30 @@ outcome = module_invoke(f"{MODULE_ID}:prompt:reply_etiquette")
 check("提示词块返回 ok", outcome.get("status") == "ok", str(outcome))
 check("提示词正文非空", len(str(outcome.get("text", ""))) > 50, str(outcome)[:120])
 
-# ── ⑧ 改地址：模块写文件，MCP 跟过去（再改回错误的，看它是否如实报断开） ──
+# 改为不可用地址，验证状态刷新
 saved = settings("set", url="ws://127.0.0.1:9/ws/agent")
 check("改为坏地址也算保存成功", saved.get("saved") is True, str(saved))
 check("改成坏地址后不再报已连接", saved.get("connected") is False, str(saved))
 view = settings("get")
 check("get 里也变成未连接", view.get("connected") is False, str(view))
-is_error, text = mcp_tool("team_whoami")
-check("MCP 侧也断了", is_error, text[:150])
+is_error, text = instance_tool("team_whoami")
+check("实例也断了", is_error, text[:150])
 
 # 改回正确地址
 saved = settings("set", url=WS)
 check("改回正确地址后重新连上", saved.get("connected") is True, str(saved))
 
-check("两个进程都还活着", module.poll() is None and mcp.poll() is None,
-      f"module={module.poll()} mcp={mcp.poll()}")
+check("模块还在运行", module.poll() is None, str(module.poll()))
 
 # 收尾
 module_send({"type": "drain", "payload": {"deadline_ms": 2000}})
-mcp.stdin.close()
-for proc in (module, mcp):
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-
-for name, proc in (("module", module), ("mcp", mcp)):
-    err = proc.stderr.read()
-    if err.strip():
-        print(f"--- {name} stderr（末尾）---")
-        print("\n".join(err.strip().splitlines()[-5:]))
+try:
+    module.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    module.kill()
+    module.wait()
+if module.returncode:
+    print(module.stderr.read().decode(errors="replace")[-1000:])
 
 print()
 if failures:

@@ -198,7 +198,7 @@ check("发送者渲染成 @echo", "@echo" in history, history[:300])
 send("prompts/list", {})
 resp = recv() or {}
 prompts = resp.get("result", {}).get("prompts", [])
-check("三个提示词", len(prompts) == 3, str([p["name"] for p in prompts]))
+check("包含 hook 提示词", any(p["name"] == "hook_transport" for p in prompts), str([p["name"] for p in prompts]))
 send("prompts/get", {"name": "reply_etiquette"})
 resp = recv() or {}
 messages = resp.get("result", {}).get("messages", [])

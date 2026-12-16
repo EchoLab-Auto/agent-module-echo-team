@@ -27,6 +27,7 @@ SETTINGS_METHOD = "echo-team.settings"
 # 用临时目录当配置根：绝不碰用户真实的 ~/.config/echoteam/agent.json
 sandbox = tempfile.mkdtemp(prefix="echo-team-smoke-")
 env = dict(os.environ)
+env["ECHOTEAM_CONFIG_DIR"] = sandbox
 env["XDG_CONFIG_HOME"] = sandbox
 env.pop("ECHOTEAM_URL", None)
 env.pop("ECHOTEAM_AGENT_TOKEN", None)
@@ -96,9 +97,13 @@ panel = [c for c in kinds.get("custom", []) if c.get("custom_kind") == "panel_ui
 texts = kinds.get("text", [])
 commands = kinds.get("command", [])
 
-# 工具由 echo-team-mcp 经 agent-module-mcp 提供，模块不该再声明一份
-check("模块不声明工具（工具归 MCP）", len(tools) == 0, str([t.get("name") for t in tools]))
-check("提示词文本块有 3 条", len(texts) == 3, str(texts))
+check("没有重复声明全局工具", not tools, str(tools))
+instances = [c["payload"] for c in kinds.get("custom", []) if c.get("custom_kind") == "echo-agent.instance"]
+check("单个 echoteam 实例", len(instances) == 1 and instances[0]["name"] == "echoteam", str(instances))
+if instances:
+    names = sorted(t["name"] for t in instances[0]["tools"])
+    check("实例只声明五个工具", names == ["team_list_channels", "team_list_members", "team_read_messages", "team_send_message", "team_whoami"], str(names))
+check("包含 hook 提示词", any(t["key"] == f"{MODULE_ID}:prompt:hook_transport" for t in texts), str(texts))
 check("文本块键带模块前缀", all(t["key"].startswith(f"{MODULE_ID}:prompt:") for t in texts), str(texts))
 check("面板命令域已声明", any(c.get("name") == SETTINGS_METHOD for c in commands), str(commands))
 check("面板 UI 声明已上报", len(panel) == 1, str(panel))
@@ -135,10 +140,15 @@ result = invoke("c1", "team_whoami")
 outcome = result.get("outcome", {})
 check("工具调用有回执", result.get("call_id") == "c1", str(result))
 check(
-    "模块不认识工具名（工具归 MCP）",
+    "不能绕过实例直接调用工具",
     outcome.get("status") == "error" and outcome.get("code") == "unknown_contribution",
     str(outcome),
 )
+
+outcome = invoke("c2", "echoteam:custom", {"method": "team_wait_events", "payload": {"timeout_secs": 1}})["outcome"]
+check("禁止实例抢读 hook 事件", outcome.get("code") == "unknown_tool", str(outcome))
+outcome = invoke("c3", "echoteam:custom", {"method": "team_whoami"})["outcome"]
+check("未配置时实例工具返回业务错误", outcome.get("code") == "tool_failed", str(outcome))
 
 # 提示词文本块：正文来自 echo-team-mcp 的同一份常量
 outcome = invoke("p1", f"{MODULE_ID}:prompt:reply_etiquette")["outcome"]
@@ -179,8 +189,8 @@ check(
     str(saved),
 )
 check(
-    "set 解释了为什么（没有 echo-team-mcp 在跑）",
-    "echo-team-mcp" in str(saved.get("message", "")),
+    "set 区分保存成功和连接失败",
+    saved.get("saved") is True and "已保存" in saved.get("message", "") and "echo-team-mcp" not in saved["message"],
     str(saved),
 )
 

@@ -18,6 +18,7 @@ BIN = sys.argv[1] if len(sys.argv) > 1 else "./target/debug/echo-team-mcp"
 env = dict(os.environ)
 # 用临时配置根：绝不碰用户真实的 ~/.config/echoteam
 sandbox = tempfile.mkdtemp(prefix="echo-team-mcp-smoke-")
+env["ECHOTEAM_CONFIG_DIR"] = sandbox
 env["XDG_CONFIG_HOME"] = sandbox
 env["ECHOTEAM_AGENT_TOKEN"] = "atk_smoke_test"
 env["ECHOTEAM_URL"] = "ws://127.0.0.1:9/ws/agent"

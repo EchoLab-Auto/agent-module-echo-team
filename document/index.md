@@ -9,14 +9,14 @@ link: ["architecture | 架构", "mcp-server | MCP server", "module | Core 模块
 
 # agent-module-echo-team 文档总览
 
-> **定位**：本目录是 `agent-module-echo-team` 仓库的文档群。它回答"这个仓库里的两个 crate 各干什么、为什么这么切、怎么接进 Core"。读者：要把它装进自己机器的部署者、要改它的开发者、以及排查"工具在但不动 / 卡片不见了"的人。
+> **定位**：本目录是 `agent-module-echo-team` 仓库的文档群。它回答"这个仓库里的两个 crate 各干什么、为什么这么切、怎么接进 Core 或第三方 MCP 宿主"。读者：要把它装进自己机器的部署者、要改它的开发者、以及排查"工具在但不动 / 卡片不见了"的人。
 
 这个仓库交付两件东西，加一个前端 bundle：
 
 | 组成 | 是什么 | 入口 |
 |---|---|---|
-| `crates/echo-team-mcp` | **MCP server**：把 Team 的 Agent API 转成 MCP 工具与提示词 | [MCP server](./mcp-server.md) |
-| `crates/agent-module-echo-team` | **Core 模块**：面板命令域 + 提示词文本块 | [Core 模块](./module.md) |
+| `crates/agent-module-echo-team` | **Core 模块**：自己连 Team，注册 `echoteam` 实例（5 个工具）、4 个提示词文本块、面板命令域与卡片 | [Core 模块](./module.md) |
+| `crates/echo-team-mcp` | **独立 MCP server**：给第三方 MCP 宿主用（6 个工具、4 个提示词） | [MCP server](./mcp-server.md) |
 | `panel-ui/` | 侧边栏卡片的 ES bundle | [面板卡片](./panel-card.md) |
 
 外加 `scripts/` 下四个自检脚本，覆盖协议层与两条端到端链路。
@@ -25,24 +25,24 @@ link: ["architecture | 架构", "mcp-server | MCP server", "module | Core 模块
 
 - **想装上它**：本页 → [接入与排障](./integration.md)
 - **想理解为什么这么切**：本页 → [架构](./architecture.md) → [设置与状态文件](./settings-store.md)
-- **想改 MCP 那一侧**（工具、提示词、连接）：[MCP server](./mcp-server.md)
-- **想改面板那一侧**（卡片、命令域）：[Core 模块](./module.md) → [面板卡片](./panel-card.md)
+- **想改 Core 那条链路**（实例 hook、工具、提示词）：[Core 模块](./module.md)
+- **想改独立 MCP 那一侧**（工具、提示词、连接）：[MCP server](./mcp-server.md)
 
 ## 一句话结论
 
-工具是"模型能做什么"，由 **MCP** 定义；卡片是"人怎么配置它"，由 **Core 模块** 提供。两者通过两个文件协作，谁也不直接指挥谁。
+同一个 Agent 身份只走一条连接。Core 路线由模块自己持有连接，收到 Team 的 `Task` 经 `core_api.submit_input` 起一轮 turn；第三方 MCP 宿主直接拉 `echo-team-mcp`。工具与提示词的正文只有 `echo-team-mcp` crate 一份定义，两条入口共用。
 
 ## 分层导航
 
 **机制层**
 
-- [architecture.md](./architecture.md) — 架构：三方分工、数据流、为什么模块不自己连 Team
-- [settings-store.md](./settings-store.md) — 设置与状态文件：两个单向文件、优先级、热重载、陈旧判定
+- [architecture.md](./architecture.md) — 架构：两条接入路线、为什么同一个身份只走一条连接、实例 hook 怎么起 turn
+- [settings-store.md](./settings-store.md) — 设置与状态文件：两个单向文件、优先级、热重载、10 秒判死
 
 **子系统层**
 
-- [mcp-server.md](./mcp-server.md) — `echo-team-mcp`：六个工具、三个提示词、连接与重连
-- [module.md](./module.md) — `agent-module-echo-team`：贡献清单、命令域、为什么不声明工具
+- [mcp-server.md](./mcp-server.md) — `echo-team-mcp`：六个工具、四个提示词、连接与重连
+- [module.md](./module.md) — `agent-module-echo-team`：贡献清单、实例 hook、面板命令域
 - [panel-card.md](./panel-card.md) — 面板卡片：结构、数据通路、状态口径、令牌遮罩
 
 **操作层**
