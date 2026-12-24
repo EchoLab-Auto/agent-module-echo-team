@@ -63,6 +63,8 @@ pub const TEMPLATES: &[Template] = &[
                - sender.user_id / sender.name 是发消息的人\n\
                - metadata.message_id 是触发消息的 id（回复时填 reply_to）\n\
                - metadata.task_id / metadata.turn_index 是任务编号与你在该频道的第几轮\n\
+               消息里可能带图片或文件：images 是随消息附带的图片（会直接给你看到），\n\
+               files 是已下载到本机的附件（name / path / size，可用文件工具读取 path）\n\
                每条 hook 必须用 team_send_message 回一次（channel_id = channel.group_id，reply_to = metadata.message_id）；\n\
                普通文本输出只是后台文本，Team 里看不到。\n\
                需要上下文先调 team_read_messages（channel_id 用 group_id）；不要编造频道 id 或消息 id。",

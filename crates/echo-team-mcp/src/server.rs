@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use echoteam_domain::model::{Channel, ChannelKind, Member, Presence};
+use echoteam_domain::model::{Block, Channel, ChannelKind, Member, Message, Presence};
 use echoteam_domain::protocol::{AgentOutbound, TriggerKind};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -286,7 +286,7 @@ impl TeamServer {
                 message.seq,
                 name_of(&members, &message.sender_id),
                 message.id,
-                message.plain_text()
+                message_body(message)
             ));
         }
         if page.has_more {
@@ -378,6 +378,53 @@ fn channel_line(channel: &Channel) -> String {
     )
 }
 
+/// 消息正文 + 附件清单（`team_read_messages` 与 `team_wait_events` 的输出共用）。
+///
+/// 附件块本身没有正文：不列出来，模型就完全看不到"这条消息带了图 / 文件"。
+fn message_body(message: &Message) -> String {
+    let text = message.plain_text();
+    let attachments = attachment_lines(message);
+    if attachments.is_empty() {
+        text
+    } else if text.trim().is_empty() {
+        format!("附件：\n{attachments}")
+    } else {
+        format!("{text}\n附件：\n{attachments}")
+    }
+}
+
+/// 消息里的附件清单（名称 / MIME / 大小 / URL），与给 Core 的指令里的口径一致。
+fn attachment_lines(message: &Message) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for block in &message.blocks {
+        if let Block::Attachment {
+            name,
+            url,
+            mime,
+            size,
+        } = block
+        {
+            let kind = if mime.starts_with("image/") { "图片" } else { "文件" };
+            lines.push(format!("- {kind} {name}（{mime}，{}）：{url}", size_text(*size)));
+        }
+    }
+    lines.join("\n")
+}
+
+/// 附件大小的可读形式（与服务端 `attachments_summary` 同一口径）。
+fn size_text(size: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    let bytes = size as f64;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes / MB)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes / KB)
+    } else {
+        format!("{size} B")
+    }
+}
+
 /// `sender_id` → `@username`；查不到就退回 id（不能因此少一行信息）。
 fn name_of(names: &[Member], id: &str) -> String {
     names
@@ -427,7 +474,7 @@ fn render_event(event: AgentOutbound, names: &[Member]) -> String {
                     message.seq,
                     name_of(names, &message.sender_id),
                     message.id,
-                    message.plain_text()
+                    message_body(message)
                 ));
             }
             out.push_str(
@@ -440,7 +487,7 @@ fn render_event(event: AgentOutbound, names: &[Member]) -> String {
             message.channel_id,
             message.seq,
             name_of(names, &message.sender_id),
-            message.plain_text()
+            message_body(&message)
         ),
         AgentOutbound::Cancel { task_id } => format!(
             "任务 {task_id} 被取消了。别再继续这个任务。"
@@ -476,4 +523,42 @@ fn arg_text(args: &Option<JsonObject>, key: &str) -> Option<String> {
 
 fn arg_u64(args: &Option<JsonObject>, key: &str) -> Option<u64> {
     args.as_ref()?.get(key)?.as_u64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_body_appends_attachment_list() {
+        let mut message = Message::new_text("chn_1", "usr_1", 5, "看看这个");
+        message.blocks.push(Block::Attachment {
+            name: "photo.png".into(),
+            url: "/api/attachments/att_1/photo.png".into(),
+            mime: "image/png".into(),
+            size: 2048,
+        });
+        let body = message_body(&message);
+        assert!(body.starts_with("看看这个\n附件：\n"), "{body}");
+        assert!(
+            body.contains("- 图片 photo.png（image/png，2.0 KB）：/api/attachments/att_1/photo.png"),
+            "{body}"
+        );
+
+        // 只有附件、没有正文：附件清单仍然要出现
+        let mut only = Message::new_text("chn_1", "usr_1", 6, "");
+        only.blocks = vec![Block::Attachment {
+            name: "报告.pdf".into(),
+            url: "/api/attachments/att_2/report.pdf".into(),
+            mime: "application/pdf".into(),
+            size: 3 * 1024 * 1024,
+        }];
+        let body = message_body(&only);
+        assert!(body.starts_with("附件：\n"), "{body}");
+        assert!(body.contains("- 文件 报告.pdf（application/pdf，3.0 MB）"), "{body}");
+
+        // 没有附件：就是纯文本，不出现「附件：」
+        let plain = Message::new_text("chn_1", "usr_1", 7, "hi");
+        assert_eq!(message_body(&plain), "hi");
+    }
 }

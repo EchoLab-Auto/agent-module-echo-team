@@ -38,6 +38,7 @@
 //! 正文来源仍然是 `echo_team_mcp::prompts::TEMPLATES`——**同一个常量**，
 //! 不存在"给 Claude 用的那份和 Core 看到的不一样"。
 
+pub mod media;
 pub mod serve;
 
 pub use echo_team_mcp::config::{mask_token, settings_path, status_path, Config};

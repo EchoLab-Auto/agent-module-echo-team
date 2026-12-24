@@ -402,7 +402,7 @@ fn spawn_inbound_pump(client: Client, host: HostClient) {
 /// 反压（有界队列满）时小步退避重试：和 QQ 的 HostBridge 同一套做法。
 /// 重试耗尽只记日志——任务丢了总比把泵卡死强（下一轮触发还会来）。
 async fn submit_task(client: &Client, host: &HostClient, task: &AgentTask) {
-    let wire = task_to_wire(client, task).await;
+    let wire = task_to_wire(client, host, task).await;
     let payload = json!({ "message": wire });
     let mut backoff = Duration::from_millis(100);
     for attempt in 0..3 {
@@ -434,10 +434,14 @@ async fn submit_task(client: &Client, host: &HostClient, task: &AgentTask) {
 ///
 /// - `channel` 一律按 group 形态：Team 的频道（含单聊频道）都有自己的 id，
 ///   `scope_id` 要能落到频道上；只给 dm 形态会让所有单聊挤进同一个空 scope_id。
-/// - `content` 用服务端给的 `task.instruction`（已含"谁在哪儿 @ 了你"与触发消息正文）。
+/// - `content` 用服务端给的 `task.instruction`（已含"谁在哪儿 @ 了你"、触发消息
+///   正文与附件清单）。
+/// - `images` / `files` 来自触发消息里的附件块：图片下载后进 Core 媒体库
+///   （`/media/<id>` 引用，视觉模型能看），文件落盘给绝对路径（模型可读）。
+///   下载失败只在对应 `files` 条目里带 `error`，不拦整条消息。
 /// - `metadata` 带 task_id / channel_id / message_id / turn_index：
 ///   模型按传输技能里说的，用它们拼 `team_send_message` 的参数。
-async fn task_to_wire(client: &Client, task: &AgentTask) -> Value {
+async fn task_to_wire(client: &Client, host: &HostClient, task: &AgentTask) -> Value {
     let trigger = &task.trigger;
     let sender_id = trigger.message.sender_id.clone();
     // 把 sender_id 换成一个可读的名字（换不到就留空，不影响别的字段）。
@@ -456,6 +460,15 @@ async fn task_to_wire(client: &Client, task: &AgentTask) -> Value {
         TriggerKind::Proactive => "proactive",
         TriggerKind::Manual => "manual",
     };
+    // 入站附件：图片进 Core 媒体库（`images`），所有附件落盘进 `files`。
+    let config = client.config().await;
+    let (images, files) = match crate::media::http_origin(&config.url) {
+        Some(origin) => {
+            crate::media::prepare_attachments(host, &origin, &config.token, &trigger.message.blocks)
+                .await
+        }
+        None => (Vec::new(), Vec::new()),
+    };
     json!({
         "instance": INSTANCE_NAME,
         "platform": INSTANCE_PLATFORM,
@@ -466,6 +479,8 @@ async fn task_to_wire(client: &Client, task: &AgentTask) -> Value {
         "content": task.instruction,
         "timestamp": trigger.message.created_at / 1000,
         "at_me": trigger.kind == TriggerKind::Mention,
+        "images": images,
+        "files": files,
         "metadata": {
             "task_id": task.task_id,
             "channel_id": task.channel.id,

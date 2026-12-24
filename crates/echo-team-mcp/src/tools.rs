@@ -49,8 +49,8 @@ pub fn all() -> Vec<Tool> {
         ),
         Tool::new(
             "team_read_messages",
-            "读频道里的历史消息（升序返回，纯文本）。默认取最新 30 条；\
-             想看更早的，把返回里的 next_before_seq 作为 before_seq 再调一次。",
+            "读频道里的历史消息（升序返回，纯文本；带图片/文件的消息会附上附件清单）。\
+             默认取最新 30 条；想看更早的，把返回里的 next_before_seq 作为 before_seq 再调一次。",
             schema(json!({
                 "type": "object",
                 "properties": {

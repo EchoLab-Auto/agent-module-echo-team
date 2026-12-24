@@ -37,6 +37,9 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
+# 入站附件下载（图片 / 文件）：Agent 用自己的令牌 GET 服务端附件端点。
+# 与 EchoTeamServer 同一套 rustls（不依赖系统 openssl）。
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 # ── 本机联调（可选）────────────────────────────────────────────────────
 #

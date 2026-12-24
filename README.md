@@ -20,6 +20,20 @@
 
 `team_wait_events` 仅用于独立 MCP。Core 实例由 hook 接收任务，不主动轮询。
 
+## 附件（图片 / 文件）
+
+消息里带 `Block::Attachment` 时：
+
+- 服务端把附件清单写进给 Agent 的指令正文（名称 / MIME / 大小 / 下载地址）；
+- 模块把任务交给 Core 之前，用 Agent 自己的令牌（`atk_…`）把附件下载到本机：
+  - 图片（`image/*`）交给 Core 媒体库（`core_api.store_media`），以 `/media/<id>`
+    引用放进 `images` —— 视觉模型可以直接看到；
+  - 所有附件落盘到 `$ECHO_MODULE_DATA_DIR/downloads/`，绝对路径放进 `files` ——
+    模型可以用文件 / shell 工具读取；
+- `team_read_messages` 与 `team_wait_events` 的输出同样附带附件清单。
+
+下载失败或超过大小上限的附件只在对应 `files` 条目里带 `error`，不拦整条消息。
+
 ## 提示词
 
 四个模板作为文本块进入 Core：
