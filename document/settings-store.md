@@ -35,6 +35,23 @@ link: []
 两条路线共用同一个配置目录会互相踩：Core 模块与第三方宿主同时拿着同一个令牌抢一条
 连接，谁都被顶掉。多身份 / 两条路线要用不同的 `ECHOTEAM_CONFIG_DIR`。
 
+## 多档目录（多个 EchoTeam 身份并存）
+
+`ECHOTEAM_PROFILE` 非空时，上面两个文件搬到该档自己的子目录：
+
+```text
+~/.config/echoteam/agent.json                         默认档（无 ECHOTEAM_PROFILE）
+~/.config/echoteam/status.json
+~/.config/echoteam/profiles/<profile>/agent.json      具名档
+~/.config/echoteam/profiles/<profile>/status.json
+```
+
+`<profile>` 经 `normalize_profile` 规整（只留 ASCII 字母数字、`-`、`_`，小写，
+≤40 字符）。档与档之间完全隔离：每档一条 `[[module]]` 条目（模块 id
+`echo-agent.echo-team.<profile>`）、一个模块进程、一条 WS 连接，对应的
+`agent.json` / `status.json` 各写各的——改一档的令牌不会覆盖另一档。默认档的
+路径与旧版本一字不差，升级不需要迁移。
+
 ## 为什么不放 `modules.toml`
 
 三个理由，按重要性排：

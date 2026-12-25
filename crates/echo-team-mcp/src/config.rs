@@ -71,12 +71,18 @@ use serde::{Deserialize, Serialize};
 /// 早先 SDK 文档里的 `8787` 是旧值，写死 8787 会让新部署默认连错端口。
 pub const DEFAULT_URL: &str = "ws://127.0.0.1:8788/ws/agent";
 
-/// 设置文件的相对路径（`$XDG_CONFIG_HOME` 下）。
-const SETTINGS_SUBPATH: &str = "echoteam/agent.json";
+/// `echoteam` 配置目录名（`<config_root>/echoteam`）。
+const CONFIG_DIR_NAME: &str = "echoteam";
+/// 默认档的设置文件名（`<config_root>/echoteam/agent.json`）。
+const SETTINGS_FILE: &str = "agent.json";
+/// 默认档的状态文件名（`<config_root>/echoteam/status.json`）。
+const STATUS_FILE: &str = "status.json";
+/// 具名档的子目录：`<config_root>/echoteam/profiles/<profile>/{agent,status}.json`。
+const PROFILES_DIR: &str = "profiles";
 /// 早期版本的令牌文件（保留兼容：升级后不该"工具都在但连不上"）。
 const LEGACY_TOKEN_SUBPATH: &str = "echoteam/agent-token";
-/// 连接状态文件��相对路径（本进程写，模块读）。
-const STATUS_SUBPATH: &str = "echoteam/status.json";
+/// 配置档名（多 Agent 身份并存时，一个档 = 一个 EchoTeam 身份 = 一个模块条目）。
+pub const PROFILE_ENV: &str = "ECHOTEAM_PROFILE";
 
 /// 一份设置。与 `agent-module-echo-team` 的面板卡片读写的是**同一个结构**。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,17 +286,74 @@ fn env_dir(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// 设置文件：`$XDG_CONFIG_HOME/echoteam/agent.json`。
-pub fn settings_path() -> PathBuf {
-    config_root().join(SETTINGS_SUBPATH)
+/// 把原始档名规整成目录可用的形式：只留 ASCII 字母数字、`-`、`_`，
+/// 其余字符换成 `-`，首尾 `-` 裁掉，最长 40 字符；空 → 空（默认档）。
+///
+/// 档名会拼进配置目录（`echoteam/profiles/<name>/`）与实例名
+/// （`echoteam-<name>`），所以不能带路径分隔符、空格或大写歧义字符。
+pub fn normalize_profile(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    cleaned.trim_matches('-').chars().take(40).collect()
 }
 
-/// 状态文件：本进程写、面板卡片读（见 [`crate::status`]）。
+/// 当前配置档（`ECHOTEAM_PROFILE`；空/未设置 = 默认档）。
+pub fn profile() -> String {
+    std::env::var(PROFILE_ENV)
+        .map(|value| normalize_profile(&value))
+        .unwrap_or_default()
+}
+
+/// 某档的配置目录：默认档 `<config_root>/echoteam`，具名档
+/// `<config_root>/echoteam/profiles/<profile>`。
+///
+/// 档之间完全隔离（各自的 `agent.json` 与 `status.json`）：多个 EchoTeam
+/// 身份并存时，改一个的令牌不会覆盖另一个。
+pub fn profile_dir_for(profile: &str) -> PathBuf {
+    let base = config_root().join(CONFIG_DIR_NAME);
+    if profile.is_empty() {
+        base
+    } else {
+        base.join(PROFILES_DIR).join(profile)
+    }
+}
+
+/// 某档的设置文件：`<profile_dir>/agent.json`。
+pub fn settings_path_for(profile: &str) -> PathBuf {
+    profile_dir_for(profile).join(SETTINGS_FILE)
+}
+
+/// 某档的状态文件：`<profile_dir>/status.json`。
+pub fn status_path_for(profile: &str) -> PathBuf {
+    profile_dir_for(profile).join(STATUS_FILE)
+}
+
+/// 当前档的设置文件（默认档 = `$XDG_CONFIG_HOME/echoteam/agent.json`，
+/// 与旧版本一字不差）。
+pub fn settings_path() -> PathBuf {
+    settings_path_for(&profile())
+}
+
+/// 当前档的状态文件：本进程写、面板卡片读（见 [`crate::status`]）。
 pub fn status_path() -> PathBuf {
-    config_root().join(STATUS_SUBPATH)
+    status_path_for(&profile())
 }
 
 fn read_legacy_token() -> Option<String> {
+    // 只有默认档沿用旧的 `echoteam/agent-token` 文件；具名档从一开始就是
+    // `profiles/<name>/agent.json`，没有历史包袱。
+    if !profile().is_empty() {
+        return None;
+    }
     let text = std::fs::read_to_string(config_root().join(LEGACY_TOKEN_SUBPATH)).ok()?;
     let token = text.trim().to_string();
     (!token.is_empty()).then_some(token)
@@ -352,6 +415,41 @@ mod tests {
         // 环境变量是进程级的，测试里串行改不安全；这里只验解析函数本身的行为
         // （env_dir 对空串返回 None，这是"未设置"与"设了空串"的统一）。
         assert!(env_dir("__ECHOTEAM_DEFINITELY_UNSET__").is_none());
+    }
+
+    #[test]
+    fn 档名规整成目录安全的片段() {
+        assert_eq!(normalize_profile(""), "");
+        assert_eq!(normalize_profile("  "), "");
+        assert_eq!(normalize_profile("coder-002"), "coder-002");
+        assert_eq!(normalize_profile("Coder_002"), "coder_002");
+        assert_eq!(normalize_profile("../etc/passwd"), "etc-passwd");
+        assert_eq!(normalize_profile("a b"), "a-b");
+        assert_eq!(normalize_profile("-x-"), "x");
+        assert_eq!(normalize_profile("设计"), "");
+        assert_eq!(normalize_profile(&"x".repeat(80)).len(), 40);
+        assert!(!normalize_profile("../x").contains('/'));
+    }
+
+    #[test]
+    fn 默认档与具名档的路径互不覆盖() {
+        let default_settings = settings_path_for("");
+        let default_status = status_path_for("");
+        assert!(default_settings.ends_with("echoteam/agent.json"), "{default_settings:?}");
+        assert!(default_status.ends_with("echoteam/status.json"), "{default_status:?}");
+
+        let named = settings_path_for("coder-002");
+        assert!(
+            named.ends_with("echoteam/profiles/coder-002/agent.json"),
+            "{named:?}"
+        );
+        let named_status = status_path_for("coder-002");
+        assert!(
+            named_status.ends_with("echoteam/profiles/coder-002/status.json"),
+            "{named_status:?}"
+        );
+        assert_ne!(default_settings, named);
+        assert_ne!(default_status, named_status);
     }
 
     #[test]

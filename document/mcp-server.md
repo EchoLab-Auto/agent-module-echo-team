@@ -109,7 +109,7 @@ agent.json 的 mtime 变了
 
 ## 边界
 
-- **一个进程 = 一个 Agent 身份**。第三方宿主多身份靠多个 `servers` 条目，各有各的令牌。
+- **一个进程 = 一个 Agent 身份**。第三方宿主多身份靠多个 `servers` 条目，各有各的令牌（可用 `ECHOTEAM_PROFILE` 让多条的配置文件也分档）。
 - **不与 Core 模块同身份同时跑**。同一个 agent 只保留最后一条连接，两边会互相顶掉。
 - **不转发 MCP 的通知**。规范里的 `notifications/*` 这条实现没做，Team 的事件只能靠 `team_wait_events` 拉。
 - **读不到加密频道**。服务端没有频道密钥，查询直接返回 `encrypted_channel`。

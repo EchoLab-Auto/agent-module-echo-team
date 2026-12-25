@@ -36,13 +36,17 @@ use echo_team_mcp::status;
 use echoteam_domain::protocol::{AgentOutbound, AgentTask, TriggerKind};
 use serde_json::{json, Value};
 
-/// 模块 id（`modules.toml` 的 `id` 应与它一致）。
+/// 默认档的模块 id（`modules.toml` 的 `id` 应与它一致）。
+///
+/// 具名档（`ECHOTEAM_PROFILE=<p>`）的模块 id 是 `echo-agent.echo-team.<p>`，
+/// 见 [`ModuleIdentity::for_profile`]。
 pub const MODULE_ID: &str = "echo-agent.echo-team";
 
 /// 面板命令域的名字（面板经 `InvokeModuleOp` 点名它）。
+/// 所有档共用同一个方法名——Core 的 `InvokeModuleOp` 按模块 id 精确路由。
 pub const SETTINGS_METHOD: &str = "echo-team.settings";
 
-/// 提示词文本块键前缀。宿主装配时按 key 去重，所以必须带模块名。
+/// 默认档的提示词文本块键前缀（`<module_id>:prompt:`；具名档换成自己的模块 id）。
 pub const TEXT_KEY_PREFIX: &str = "echo-agent.echo-team:prompt:";
 
 /// 面板 UI bundle 的站点相对路径（Panel 静态目录下的位置）。
@@ -66,6 +70,81 @@ pub const INSTANCE_PLATFORM: &str = "echoteam";
 pub const INSTANCE_KIND: &str = "echo-agent.instance";
 /// Core 的模块实例宿主服务名（`HostCall.service`）。
 const CORE_API_SERVICE: &str = "core_api";
+/// 实例归属人格的缺省值（没设 `ECHOTEAM_PERSONA` 时用它，保持旧部署不变）。
+pub const DEFAULT_PERSONA: &str = "Alice";
+/// 实例归属人格的环境变量（每个 `[[module]]` 条目可以指到不同人格）。
+pub const PERSONA_ENV: &str = "ECHOTEAM_PERSONA";
+
+/// 模块的「身份」：一个 `[[module]]` 条目 = 一个 EchoTeam Agent 身份。
+///
+/// 默认档（`ECHOTEAM_PROFILE` 未设置 / 空）与旧部署**一字不差**：
+///   `module_id = echo-agent.echo-team`、`instance = echoteam`、
+///   persona 缺省 `Alice`、配置在 `echoteam/agent.json`。
+///
+/// 具名档（`ECHOTEAM_PROFILE=coder-002`）是并存的另一个身份：
+///   - `module_id = echo-agent.echo-team.coder-002`（须与 modules.toml 的 `id` 一致）
+///   - `instance  = echoteam-coder-002`（Core 用它做会话的 `account` 维度，
+///     与控制台 tool 的 `account` 寻址；与默认实例的会话互不串）
+///   - `persona`  = `ECHOTEAM_PERSONA`（未设 = `Alice`）
+///   - 配置/状态在 `echoteam/profiles/coder-002/{agent,status}.json`（互不覆盖）
+///
+/// 多个身份 = 多个 `[[module]]` 条目（同一个二进制、不同 env），各起一个进程、
+/// 各持一条 WS 连接、各写各的配置与状态——进程级隔离，互不挤占。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleIdentity {
+    /// 配置档名（空 = 默认档）。
+    pub profile: String,
+    /// 模块 id：manifest claim / 文本块键前缀 / 工具包标签都用它。
+    pub module_id: String,
+    /// Core 模块实例名（实例贡献的 `name`）。
+    pub instance: String,
+    /// 实例归属人格（`InstanceContribution.persona`）。
+    pub persona: String,
+}
+
+impl ModuleIdentity {
+    /// 按档名构造身份（`persona = None` → 用缺省人格）。
+    pub fn for_profile(profile: &str, persona: Option<&str>) -> Self {
+        let profile = config::normalize_profile(profile);
+        let module_id = if profile.is_empty() {
+            MODULE_ID.to_string()
+        } else {
+            format!("{MODULE_ID}.{profile}")
+        };
+        let instance = if profile.is_empty() {
+            INSTANCE_NAME.to_string()
+        } else {
+            format!("{INSTANCE_NAME}-{profile}")
+        };
+        let persona = persona
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_PERSONA)
+            .to_string();
+        Self {
+            profile,
+            module_id,
+            instance,
+            persona,
+        }
+    }
+
+    /// 读环境变量：`ECHOTEAM_PROFILE` 与 `ECHOTEAM_PERSONA`。
+    pub fn from_env() -> Self {
+        let profile = config::profile();
+        let persona = std::env::var(PERSONA_ENV).ok();
+        Self::for_profile(&profile, persona.as_deref())
+    }
+
+    /// 面板上显示的模块/实例名（默认档就是 `EchoTeam`）。
+    pub fn display_name(&self) -> String {
+        if self.profile.is_empty() {
+            "EchoTeam".to_string()
+        } else {
+            format!("EchoTeam（{}）", self.profile)
+        }
+    }
+}
 
 /// 保存后等状态刷新多久。
 ///
@@ -86,6 +165,8 @@ const SETTLE_INTERVAL: Duration = Duration::from_millis(250);
 /// *连接* 只此一份（同一个 agent 服务端只保留最后一条连接）；`echo-team-mcp`
 /// 的 MCP server 二进制仍在，供第三方宿主用，但不再由 `agent-module-mcp` 拉起。
 pub struct EchoTeamModule {
+    /// 本进程的 EchoTeam 身份（由 `ECHOTEAM_PROFILE` / `ECHOTEAM_PERSONA` 决定）。
+    identity: ModuleIdentity,
     /// 与 Team 的 WebSocket 连接。
     client: Client,
     /// Core 的宿主服务客户端（`on_ready` 交付）。`None` = 还没握手完。
@@ -96,11 +177,22 @@ pub struct EchoTeamModule {
 
 impl EchoTeamModule {
     pub fn new() -> Self {
+        Self::with_identity(ModuleIdentity::from_env())
+    }
+
+    /// 指定身份构造（测试用；生产走 [`Self::new`] 的 env 推导）。
+    pub fn with_identity(identity: ModuleIdentity) -> Self {
         Self {
+            identity,
             client: Client::new(Config::load()),
             host: Mutex::new(None),
             link: Mutex::new(None),
         }
+    }
+
+    /// 本进程身份（`contributions` / `invoke` 里的名字都以它为准）。
+    pub fn identity(&self) -> &ModuleIdentity {
+        &self.identity
     }
 
     /// 面板命令域：`get` / `set` / `status`。
@@ -110,7 +202,7 @@ impl EchoTeamModule {
             .and_then(Value::as_str)
             .unwrap_or("get");
         match action {
-            "get" => InvokeOutcome::data(snapshot()),
+            "get" => InvokeOutcome::data(snapshot(&self.identity)),
             "set" => self.set(payload).await,
             "status" => InvokeOutcome::data(status_view()),
             other => InvokeOutcome::Error {
@@ -224,9 +316,10 @@ impl ModuleHandler for EchoTeamModule {
         let mut contributions: Vec<Contribution> = Vec::new();
 
         // 提示词 → 文本块贡献。正文在 `invoke` 里现取（同一个常量源）。
+        // 键前缀带模块 id：多个身份（多个模块条目）各自一套键，互不覆盖。
         for (order, template) in echo_team_mcp::prompts::TEMPLATES.iter().enumerate() {
             contributions.push(Contribution::Text(TextBlockContribution {
-                key: text_key(template.name),
+                key: text_key(&self.identity.module_id, template.name),
                 label: template.description.to_string(),
                 order: 1000 + order as i32,
             }));
@@ -239,19 +332,24 @@ impl ModuleHandler for EchoTeamModule {
         }));
 
         // 面板 UI：纯 MCP 宿主拿不到的那一块。
-        contributions.push(Contribution::Custom {
-            kind: "panel_ui".to_string(),
-            name: MODULE_ID.to_string(),
-            payload: json!({
-                "name": "EchoTeam",
-                "bundle": PANEL_UI_BUNDLE,
-                "sdk_version": PANEL_UI_SDK_VERSION,
-            }),
-        });
+        // 只有默认档登记——面板扩展按 id `echo-agent.echo-team` 加载一份；
+        // 具名档的面板配置由同一张卡片（默认档的模块）代管：卡片按模块 id
+        // 找到每个 EchoTeam 模块并调用它自己的 `echo-team.settings`。
+        if self.identity.profile.is_empty() {
+            contributions.push(Contribution::Custom {
+                kind: "panel_ui".to_string(),
+                name: MODULE_ID.to_string(),
+                payload: json!({
+                    "name": "EchoTeam",
+                    "bundle": PANEL_UI_BUNDLE,
+                    "sdk_version": PANEL_UI_SDK_VERSION,
+                }),
+            });
+        }
 
         // 模块实例：Core 的 hook 入口（`core_api.submit_input`）只认注册了
         // 实例贡献的模块进程。不给这条贡献，模块再能连 Team 也起不了 turn。
-        contributions.push(instance_contribution());
+        contributions.push(instance_contribution(&self.identity));
 
         contributions
     }
@@ -269,14 +367,14 @@ impl ModuleHandler for EchoTeamModule {
         // 状态心跳（面板卡片读它）——以前是 echo-team-mcp 写的，现在归本进程
         echo_team_mcp::runtime::publish_status(self.client.clone());
         // 入站泵：Team 的 AgentTask → core_api.submit_input → AgentMessageHook
-        spawn_inbound_pump(self.client.clone(), host);
+        spawn_inbound_pump(self.client.clone(), host, self.identity.instance.clone());
     }
 
     fn manifest_claim(&self) -> Option<ModuleManifestClaim> {
         Some(
-            ModuleManifestClaim::new(MODULE_ID, "tool")
-                .with_name("EchoTeam")
-                .with_package(MODULE_ID),
+            ModuleManifestClaim::new(self.identity.module_id.as_str(), "tool")
+                .with_name(self.identity.display_name())
+                .with_package(self.identity.module_id.as_str()),
         )
     }
 
@@ -285,7 +383,8 @@ impl ModuleHandler for EchoTeamModule {
         if name == SETTINGS_METHOD {
             return self.invoke_settings(&req.payload).await;
         }
-        if let Some(prompt) = name.strip_prefix(TEXT_KEY_PREFIX) {
+        let prompt_prefix = format!("{}:prompt:", self.identity.module_id);
+        if let Some(prompt) = name.strip_prefix(&prompt_prefix) {
             // 提示词正文：同一个常量源，取不到就给空串（装配不该因此失败）
             return InvokeOutcome::ok(
                 echo_team_mcp::prompts::body(prompt).unwrap_or_default(),
@@ -293,7 +392,7 @@ impl ModuleHandler for EchoTeamModule {
         }
         // 实例 op：Core 以 `<instance>:<op>` 寻址（`custom` 是统一入口，
         // 工具调用和生命周期 op 都从这里进来）。
-        if let Some(op) = instance_op(name) {
+        if let Some(op) = instance_op(&self.identity, name) {
             return self.invoke_instance(op, &req.payload).await;
         }
         InvokeOutcome::Error {
@@ -304,9 +403,9 @@ impl ModuleHandler for EchoTeamModule {
 }
 
 /// `<instance>:<op>` 里的 `<op>`；不是本实例的贡献就返回 `None`。
-fn instance_op(contribution: &str) -> Option<&str> {
+fn instance_op<'a>(identity: &ModuleIdentity, contribution: &'a str) -> Option<&'a str> {
     contribution
-        .strip_prefix(INSTANCE_NAME)
+        .strip_prefix(&identity.instance)
         .and_then(|rest| rest.strip_prefix(':'))
 }
 
@@ -317,19 +416,22 @@ fn instance_op(contribution: &str) -> Option<&str> {
 /// `package` 用模块 id `echo-agent.echo-team`：persona 的 `enabled_modules`
 /// 白名单里有它（Alice / EchoCode / base 都写了这条），换成
 /// `echo-agent.instance.echoteam` 反而没人列 → 会被模块门控摘掉工具。
-fn instance_contribution() -> Contribution {
+fn instance_contribution(identity: &ModuleIdentity) -> Contribution {
     Contribution::Custom {
         kind: INSTANCE_KIND.to_string(),
-        name: INSTANCE_NAME.to_string(),
+        name: identity.instance.clone(),
         payload: json!({
-            "name": INSTANCE_NAME,
+            "name": identity.instance,
+            // 平台标识**保持 echoteam 不变**：hook 信封 `<echoteam_message_hook>`、
+            // 提示词与 SessionKey.platform 都按它；实例名不同时 Core 会用
+            // `account` 维度把会话分开（`…@echoteam-<profile>`），不必换平台。
             "platform": INSTANCE_PLATFORM,
-            "display_name": "EchoTeam",
+            "display_name": identity.display_name(),
             // 归属人格：Core 在 `[instances.<platform>.instances]` 里找不到
             // 这个实例名时按它归属（`InstanceContribution.persona`）。
-            // 不写的话会落到「平台默认人格」（当前是 alix）——那不是我们要的。
-            "persona": "Alice",
-            "tools": echo_team_mcp::tools::instance_decls(MODULE_ID),
+            // 不写的话会落到「平台默认人格」——那不是我们要的。
+            "persona": identity.persona,
+            "tools": echo_team_mcp::tools::instance_decls(&identity.module_id),
         }),
     }
 }
@@ -377,7 +479,7 @@ impl EchoTeamModule {
 /// 这就是 QQ 那条 `AgentMessageHook` 路径在 EchoTeam 上的等价物：Core 的
 /// `core_api.submit_input` → 每实例串行 worker → `AgentMessageHook`。
 /// 没有这一棒，`@alice` 只会被服务端派成一个"任务"，永远没人接。
-fn spawn_inbound_pump(client: Client, host: HostClient) {
+fn spawn_inbound_pump(client: Client, host: HostClient, instance: String) {
     tokio::spawn(async move {
         loop {
             let event = match client.next_event(Duration::from_secs(1)).await {
@@ -391,7 +493,7 @@ fn spawn_inbound_pump(client: Client, host: HostClient) {
                 }
             };
             if let AgentOutbound::Task { task } = event {
-                submit_task(&client, &host, &task).await;
+                submit_task(&client, &host, &task, &instance).await;
             }
         }
     });
@@ -401,8 +503,8 @@ fn spawn_inbound_pump(client: Client, host: HostClient) {
 ///
 /// 反压（有界队列满）时小步退避重试：和 QQ 的 HostBridge 同一套做法。
 /// 重试耗尽只记日志——任务丢了总比把泵卡死强（下一轮触发还会来）。
-async fn submit_task(client: &Client, host: &HostClient, task: &AgentTask) {
-    let wire = task_to_wire(client, host, task).await;
+async fn submit_task(client: &Client, host: &HostClient, task: &AgentTask, instance: &str) {
+    let wire = task_to_wire(client, host, task, instance).await;
     let payload = json!({ "message": wire });
     let mut backoff = Duration::from_millis(100);
     for attempt in 0..3 {
@@ -441,7 +543,12 @@ async fn submit_task(client: &Client, host: &HostClient, task: &AgentTask) {
 ///   下载失败只在对应 `files` 条目里带 `error`，不拦整条消息。
 /// - `metadata` 带 task_id / channel_id / message_id / turn_index：
 ///   模型按传输技能里说的，用它们拼 `team_send_message` 的参数。
-async fn task_to_wire(client: &Client, host: &HostClient, task: &AgentTask) -> Value {
+async fn task_to_wire(
+    client: &Client,
+    host: &HostClient,
+    task: &AgentTask,
+    instance: &str,
+) -> Value {
     let trigger = &task.trigger;
     let sender_id = trigger.message.sender_id.clone();
     // 把 sender_id 换成一个可读的名字（换不到就留空，不影响别的字段）。
@@ -470,7 +577,9 @@ async fn task_to_wire(client: &Client, host: &HostClient, task: &AgentTask) -> V
         None => (Vec::new(), Vec::new()),
     };
     json!({
-        "instance": INSTANCE_NAME,
+        // 本进程的实例名（默认 `echoteam`；具名档 `echoteam-<profile>`）：
+        // Core 的 `submit_input` 按它路由到该实例的入站队列与归属人格。
+        "instance": instance,
         "platform": INSTANCE_PLATFORM,
         "user_id": sender_id,
         "user_name": sender_name,
@@ -498,10 +607,17 @@ async fn task_to_wire(client: &Client, host: &HostClient, task: &AgentTask) -> V
 // ─────────────────────────── 快照 ───────────────────────────
 
 /// 设置 + 连接状态的快照（不回传明文令牌）。
-fn snapshot() -> Value {
+///
+/// 带上 `profile` / `module_id` / `instance` / `persona`：面板卡片按模块 id
+/// 找到每个身份后，靠这几个字段展示「这是哪个档、归哪个人格」。
+fn snapshot(identity: &ModuleIdentity) -> Value {
     let config = Config::load();
     let mut view = status_view();
     if let Some(object) = view.as_object_mut() {
+        object.insert("profile".to_string(), json!(identity.profile));
+        object.insert("module_id".to_string(), json!(identity.module_id));
+        object.insert("instance".to_string(), json!(identity.instance));
+        object.insert("persona".to_string(), json!(identity.persona));
         object.insert("url".to_string(), json!(config.url));
         // 令牌只回遮罩：面板要能显示"已经配过了"，但不能把凭证吐回浏览器
         object.insert("token_hint".to_string(), json!(config::mask_token(&config.token)));
@@ -557,26 +673,66 @@ fn missing_status_reason() -> String {
     )
 }
 
-/// 文本块键。
-pub fn text_key(prompt_name: &str) -> String {
-    format!("{TEXT_KEY_PREFIX}{prompt_name}")
+/// 文本块键：`<module_id>:prompt:<name>`（默认档 module id = `echo-agent.echo-team`）。
+pub fn text_key(module_id: &str, prompt_name: &str) -> String {
+    format!("{module_id}:prompt:{prompt_name}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn default_identity() -> ModuleIdentity {
+        ModuleIdentity::for_profile("", None)
+    }
+
+    fn named_identity() -> ModuleIdentity {
+        ModuleIdentity::for_profile("coder-002", Some("Coder-002"))
+    }
+
     #[test]
     fn 文本块键带模块前缀() {
         assert_eq!(
-            text_key("reply_etiquette"),
+            text_key("echo-agent.echo-team", "reply_etiquette"),
             "echo-agent.echo-team:prompt:reply_etiquette"
+        );
+        assert_eq!(
+            text_key("echo-agent.echo-team.coder-002", "reply_etiquette"),
+            "echo-agent.echo-team.coder-002:prompt:reply_etiquette"
         );
     }
 
     #[test]
+    fn 默认档的身份与旧部署一字不差() {
+        let identity = default_identity();
+        assert_eq!(identity.profile, "");
+        assert_eq!(identity.module_id, "echo-agent.echo-team");
+        assert_eq!(identity.instance, "echoteam");
+        assert_eq!(identity.persona, "Alice");
+        assert_eq!(identity.display_name(), "EchoTeam");
+    }
+
+    #[test]
+    fn 具名档的身份派生自档名且互不覆盖() {
+        let identity = named_identity();
+        assert_eq!(identity.module_id, "echo-agent.echo-team.coder-002");
+        assert_eq!(identity.instance, "echoteam-coder-002");
+        assert_eq!(identity.persona, "Coder-002");
+        assert_eq!(identity.display_name(), "EchoTeam（coder-002）");
+        // 没写 persona：缺省仍是 Alice（不会出现空人格）
+        assert_eq!(ModuleIdentity::for_profile("coder-002", None).persona, "Alice");
+        // 档名先规整（空格/大写归一）
+        let odd = ModuleIdentity::for_profile(" Coder 002 ", Some(""));
+        assert_eq!(odd.profile, "coder-002");
+        assert_eq!(odd.persona, "Alice");
+        // 与默认档完全不同名
+        assert_ne!(identity.module_id, default_identity().module_id);
+        assert_ne!(identity.instance, default_identity().instance);
+    }
+
+    #[test]
     fn 贡献清单里没有工具_工具归_mcp() {
-        let contributions = EchoTeamModule::new().contributions();
+        let contributions = EchoTeamModule::with_identity(default_identity()).contributions();
         let tools: Vec<_> = contributions
             .iter()
             .filter(|c| matches!(c, Contribution::Custom { kind, .. } if kind == "echo-agent.tool"))
@@ -589,7 +745,7 @@ mod tests {
 
     #[test]
     fn 贡献清单里有三条提示词与一条面板声明() {
-        let contributions = EchoTeamModule::new().contributions();
+        let contributions = EchoTeamModule::with_identity(default_identity()).contributions();
         let texts = contributions
             .iter()
             .filter(|c| matches!(c, Contribution::Text(_)))
@@ -603,11 +759,35 @@ mod tests {
     }
 
     #[test]
+    fn 具名档只贡献自己的提示词_不重复登记面板_ui() {
+        let contributions = EchoTeamModule::with_identity(named_identity()).contributions();
+        let panels = contributions
+            .iter()
+            .filter(|c| matches!(c, Contribution::Custom { kind, .. } if kind == "panel_ui"))
+            .count();
+        assert_eq!(panels, 0, "面板扩展只由默认档登记一份");
+        let keys: Vec<String> = contributions
+            .iter()
+            .filter_map(|c| match c {
+                Contribution::Text(block) => Some(block.key.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys.len(), echo_team_mcp::prompts::TEMPLATES.len());
+        assert!(
+            keys.iter()
+                .all(|key| key.starts_with("echo-agent.echo-team.coder-002:prompt:")),
+            "{keys:?}"
+        );
+    }
+
+    #[test]
     fn 实例贡献带六个工具且平台名是_echoteam() {
-        match instance_contribution() {
+        match instance_contribution(&default_identity()) {
             Contribution::Custom { kind, name, payload } => {
                 assert_eq!(kind, INSTANCE_KIND);
                 assert_eq!(name, INSTANCE_NAME);
+                assert_eq!(payload["name"], INSTANCE_NAME);
                 assert_eq!(payload["platform"], INSTANCE_PLATFORM);
                 let tools = payload["tools"].as_array().expect("tools array");
                 assert_eq!(tools.len(), 6, "实例工具 6 个（wait_events 不进实例侧）");
@@ -625,11 +805,55 @@ mod tests {
     }
 
     #[test]
+    fn 具名档的实例贡献用自己的实例名人格与工具包() {
+        match instance_contribution(&named_identity()) {
+            Contribution::Custom { kind, name, payload } => {
+                assert_eq!(kind, INSTANCE_KIND);
+                assert_eq!(name, "echoteam-coder-002");
+                assert_eq!(payload["name"], "echoteam-coder-002");
+                // 平台仍是 echoteam（hook 信封、会话 platform 不变；隔离靠 account 维度）
+                assert_eq!(payload["platform"], INSTANCE_PLATFORM);
+                assert_eq!(payload["persona"], "Coder-002");
+                assert_eq!(payload["display_name"], "EchoTeam（coder-002）");
+                let tools = payload["tools"].as_array().expect("tools array");
+                assert_eq!(tools.len(), 6);
+                assert!(
+                    tools
+                        .iter()
+                        .all(|t| t["package"] == "echo-agent.echo-team.coder-002"),
+                    "工具包标签跟着具名模块 id：{tools:?}"
+                );
+            }
+            other => panic!("实例贡献必须是 Custom：{other:?}"),
+        }
+    }
+
+    #[test]
     fn 实例_op_只认本实例前缀() {
-        assert_eq!(instance_op("echoteam:custom"), Some("custom"));
-        assert_eq!(instance_op("echoteam:start"), Some("start"));
-        assert_eq!(instance_op("echo-team.settings"), None);
-        assert_eq!(instance_op("echo-agent.echo-team:prompt:x"), None);
+        let identity = default_identity();
+        assert_eq!(instance_op(&identity, "echoteam:custom"), Some("custom"));
+        assert_eq!(instance_op(&identity, "echoteam:start"), Some("start"));
+        assert_eq!(instance_op(&identity, "echo-team.settings"), None);
+        assert_eq!(instance_op(&identity, "echo-agent.echo-team:prompt:x"), None);
+
+        let named = named_identity();
+        assert_eq!(
+            instance_op(&named, "echoteam-coder-002:custom"),
+            Some("custom")
+        );
+        assert_eq!(instance_op(&named, "echoteam:custom"), None);
+        assert_eq!(instance_op(&identity, "echoteam-coder-002:custom"), None);
+    }
+
+    #[test]
+    fn manifest_claim_用本进程模块_id_与包名() {
+        let identity = named_identity();
+        let module = EchoTeamModule::with_identity(identity.clone());
+        let claim = module.manifest_claim().expect("manifest claim");
+        assert_eq!(claim.id, "echo-agent.echo-team.coder-002");
+        assert_eq!(claim.kind, "tool");
+        assert_eq!(claim.name, "EchoTeam（coder-002）");
+        assert_eq!(claim.package.as_deref(), Some("echo-agent.echo-team.coder-002"));
     }
 
     #[test]

@@ -42,5 +42,8 @@ pub mod media;
 pub mod serve;
 
 pub use echo_team_mcp::config::{mask_token, settings_path, status_path, Config};
-pub use serve::{EchoTeamModule, MODULE_ID, PANEL_UI_BUNDLE, SETTINGS_METHOD, TEXT_KEY_PREFIX};
+pub use serve::{
+    text_key, EchoTeamModule, ModuleIdentity, DEFAULT_PERSONA, MODULE_ID, PANEL_UI_BUNDLE,
+    PERSONA_ENV, SETTINGS_METHOD, TEXT_KEY_PREFIX,
+};
 pub use echo_team_mcp::status::Status;

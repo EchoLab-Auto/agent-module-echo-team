@@ -28,7 +28,7 @@
 //!
 //! stdout 是模块协议的帧通道，日志一律走 stderr。
 
-use agent_module_echo_team::serve::EchoTeamModule;
+use agent_module_echo_team::serve::{EchoTeamModule, ModuleIdentity};
 use echo_module_sdk::serve_stdio;
 use echo_team_mcp::config;
 
@@ -44,10 +44,15 @@ async fn main() {
         .init();
 
     let settings = config::Config::load();
+    let identity = ModuleIdentity::from_env();
     tracing::info!(
         url = %settings.url,
         configured = settings.is_ready(),
         path = %config::settings_path().display(),
+        profile = %identity.profile,
+        module_id = %identity.module_id,
+        instance = %identity.instance,
+        persona = %identity.persona,
         "agent-module-echo-team 启动"
     );
 

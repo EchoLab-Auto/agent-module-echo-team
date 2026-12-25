@@ -50,6 +50,7 @@ async fn main() -> anyhow::Result<()> {
         url = %settings.url,
         configured = settings.is_ready(),
         path = %config::settings_path().display(),
+        profile = %config::profile(),
         "echo-team-mcp 启动"
     );
 

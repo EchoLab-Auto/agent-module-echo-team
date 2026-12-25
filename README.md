@@ -84,6 +84,54 @@ cp dist/index.js ~/.local/libexec/echo-agent-panel/panel-extensions/echo-agent.e
 
 `ECHOTEAM_CONFIG_DIR` 可指定配置根目录。其下 `echoteam/agent.json` 保存设置，`echoteam/status.json` 记录连接心跳。
 
+### 多个 EchoTeam 身份并存（多 Agent）
+
+一个 EchoTeam 账号 = 一条 `[[module]]` 条目 = 一个模块进程。让两个 Agent
+（例如 `alice` 与 `Coder-002`）同时在线，各加一条条目、各用一档配置：
+
+```toml
+# 默认档：模块 id = echo-agent.echo-team，实例名 = echoteam，配置在 echoteam/agent.json
+[[module]]
+id = "echo-agent.echo-team"
+kind = "stdio"
+name = "EchoTeam"
+enabled = true
+command = "/path/to/agent-module-echo-team"
+
+# 具名档：模块 id = echo-agent.echo-team.<profile>，实例名 = echoteam-<profile>
+[[module]]
+id = "echo-agent.echo-team.coder-002"
+kind = "stdio"
+name = "EchoTeam（Coder-002）"
+enabled = true
+command = "/path/to/agent-module-echo-team"
+env = { ECHOTEAM_PROFILE = "coder-002", ECHOTEAM_PERSONA = "Coder-002" }
+```
+
+| 维度 | 默认档（无 `ECHOTEAM_PROFILE`） | 具名档 `ECHOTEAM_PROFILE=<p>` |
+|---|---|---|
+| 模块 id（manifest / 文本块键 / 工具包） | `echo-agent.echo-team` | `echo-agent.echo-team.<p>` |
+| Core 模块实例名（`InstanceContribution.name`） | `echoteam` | `echoteam-<p>` |
+| 归属人格（`ECHOTEAM_PERSONA`，缺省 `Alice`） | `Alice` | 显式写，如 `Coder-002` |
+| 设置 / 状态文件 | `echoteam/{agent,status}.json` | `echoteam/profiles/<p>/{agent,status}.json` |
+| 模块数据目录（`ECHO_MODULE_DATA_DIR`） | `modules/echo-agent.echo-team/` | `modules/echo-agent.echo-team.<p>/` |
+| WS 连接 | 一条 | 各自一条（互不顶替） |
+
+隔离靠四层：
+
+1. **进程**：每个档一个模块进程，崩溃/重连互不影响；
+2. **配置**：各自的 `agent.json` / `status.json`，改一档的令牌不会覆盖另一档；
+3. **会话**：实例名 ≠ 平台名（`echoteam`）时 Core 在 SessionKey 上带 `account`
+   维度（`echoteam:group:<频道>:<用户>@echoteam-<p>`），两人的对话历史不串；
+4. **人格与工具**：实例按 `ECHOTEAM_PERSONA` 归属人格；每个 persona 只拿到
+   自己那档实例的 `team_*` 工具（工具包标签 = 该档模块 id）。人格的
+   `enabled_modules` 要列出自己的档（如 `echo-agent.echo-team.coder-002`），
+   才会收到该档的提示词文本块。
+
+面板卡片读 `state.modules` 找出全部 `echo-agent.echo-team*` 模块，顶部出现档
+选择条，切换后可分别编辑地址与令牌（各自调用自己那条模块的
+`echo-team.settings`）。
+
 三个理由不把它放进 `modules.toml`：
 
 1. **凭证**。`[module.config]` 会进模块清单接口与日志排查面，放令牌等于主动泄漏。
@@ -100,6 +148,8 @@ cp dist/index.js ~/.local/libexec/echo-agent-panel/panel-extensions/echo-agent.e
 | `ECHOTEAM_WAIT_SECS` | `team_wait_events` 缺省等待（缺省 30） |
 | `ECHOTEAM_MAX_WAIT_SECS` | 上限（缺省 120） |
 | `ECHOTEAM_LOG` | MCP server 日志级别 |
+| `ECHOTEAM_PROFILE` | 配置档名（多身份并存；空 = 默认档） |
+| `ECHOTEAM_PERSONA` | 该档实例归属的 Core 人格（仅 `agent-module-echo-team` 读；缺省 `Alice`） |
 
 ## 面板卡片
 
@@ -165,8 +215,9 @@ python3 scripts/mcp-e2e.py ./target/debug/echo-team-mcp
 **发消息没有回执。** 服务端对 `send_message` 成功时不回帧，只在失败时回 `error`。
 工具返回的"已交给连接"不等于"已落库"。
 
-**一条连接 = 一个 Agent 身份。** Core 路线多身份各起一份模块实例（不同配置目录）；
-第三方 MCP 宿主就在 `servers` 下配多条，各自指向一个 `echo-team-mcp`。
+**一条连接 = 一个 Agent 身份。** Core 路线多身份 = 多条 `[[module]]` 条目（同一个
+二进制、不同 `ECHOTEAM_PROFILE` / `ECHOTEAM_PERSONA`，见上「多个 EchoTeam 身份
+并存」）；第三方 MCP 宿主就在 `servers` 下配多条，各自指向一个 `echo-team-mcp`。
 
 **回复不是流式。** 一次发完整消息，界面上看不到"正在打字"。要流式得走
 `echoteam-agent-sdk` 那条路。
@@ -180,7 +231,7 @@ python3 scripts/mcp-e2e.py ./target/debug/echo-team-mcp
 | 文档 | 写什么 |
 |---|---|
 | [架构](document/architecture.md) | 两条接入路线、为什么同一个身份只走一条连接、实例 hook |
-| [设置与状态文件](document/settings-store.md) | 两个单向文件、优先级、热重载、10 秒判死 |
+| [设置与状态文件](document/settings-store.md) | 两个单向文件、多档目录、优先级、热重载、10 秒判死 |
 | [MCP server](document/mcp-server.md) | 七个工具、四个提示词、连接与重连 |
 | [Core 模块](document/module.md) | 贡献清单、实例 hook、面板命令域 |
 | [面板卡片](document/panel-card.md) | 卡片结构、数据通路、状态口径、令牌遮罩 |

@@ -102,7 +102,7 @@ instances = [c["payload"] for c in kinds.get("custom", []) if c.get("custom_kind
 check("单个 echoteam 实例", len(instances) == 1 and instances[0]["name"] == "echoteam", str(instances))
 if instances:
     names = sorted(t["name"] for t in instances[0]["tools"])
-    check("实例只声明五个工具", names == ["team_list_channels", "team_list_members", "team_read_messages", "team_send_message", "team_whoami"], str(names))
+    check("实例只声明六个工具", names == ["team_list_channels", "team_list_members", "team_read_messages", "team_send_file", "team_send_message", "team_whoami"], str(names))
 check("包含 hook 提示词", any(t["key"] == f"{MODULE_ID}:prompt:hook_transport" for t in texts), str(texts))
 check("文本块键带模块前缀", all(t["key"].startswith(f"{MODULE_ID}:prompt:") for t in texts), str(texts))
 check("面板命令域已声明", any(c.get("name") == SETTINGS_METHOD for c in commands), str(commands))
@@ -236,6 +236,103 @@ err = proc.stderr.read().decode(errors="replace")
 if err.strip():
     print("--- stderr（末尾）---")
     print("\n".join(err.strip().splitlines()[-8:]))
+
+# ── 5. 具名档（ECHOTEAM_PROFILE）：身份/配置/提示词键/实例名都跟着变 ──
+# 与默认档同一个二进制、不同 env：模块 id、实例名、人格、配置目录各自独立。
+named_sandbox = tempfile.mkdtemp(prefix="echo-team-smoke-profile-")
+named_env = dict(env)
+named_env["ECHOTEAM_CONFIG_DIR"] = named_sandbox
+named_env["XDG_CONFIG_HOME"] = named_sandbox
+named_env["ECHOTEAM_PROFILE"] = "coder-002"
+named_env["ECHOTEAM_PERSONA"] = "Coder-002"
+named_id = "echo-agent.echo-team.coder-002"
+named = subprocess.Popen(
+    [BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=named_env
+)
+
+
+def named_send(frame):
+    body = json.dumps(frame).encode()
+    named.stdin.write(struct.pack("<I", len(body)) + body)
+    named.stdin.flush()
+
+
+def named_recv():
+    head = named.stdout.read(4)
+    if len(head) < 4:
+        return None
+    size = struct.unpack("<I", head)[0]
+    return json.loads(named.stdout.read(size))
+
+
+named_send(
+    {
+        "type": "hello",
+        "payload": {"protocol": "echo-module", "version": 1, "module_id": named_id, "config": {}},
+    }
+)
+named_welcome, named_register, named_ready = named_recv(), named_recv(), named_recv()
+check("具名档握手成功", named_ready is not None and named_ready.get("type") == "ready", str(named_ready))
+n_contributions = (named_register or {}).get("payload", {}).get("contributions", [])
+n_instances = [
+    c["payload"]
+    for c in n_contributions
+    if c.get("kind") == "custom" and c.get("custom_kind") == "echo-agent.instance"
+]
+check(
+    "具名档声明自己的实例名与人格",
+    len(n_instances) == 1
+    and n_instances[0]["name"] == "echoteam-coder-002"
+    and n_instances[0].get("persona") == "Coder-002"
+    and n_instances[0].get("platform") == "echoteam",
+    str(n_instances),
+)
+n_panels = [
+    c for c in n_contributions if c.get("kind") == "custom" and c.get("custom_kind") == "panel_ui"
+]
+check("具名档不重复登记面板 UI", len(n_panels) == 0, str(n_panels))
+n_texts = [c for c in n_contributions if c.get("kind") == "text"]
+check(
+    "具名档文本块键带自己的模块 id",
+    len(n_texts) == 4
+    and all(t["key"].startswith(f"{named_id}:prompt:") for t in n_texts),
+    str([t["key"] for t in n_texts]),
+)
+n_manifest = (named_register or {}).get("payload", {}).get("manifest") or {}
+check("具名档自述身份 id 是具名模块 id", n_manifest.get("id") == named_id, str(n_manifest))
+
+named_send(
+    {
+        "type": "invoke",
+        "payload": {
+            "call_id": "n1",
+            "contribution": SETTINGS_METHOD,
+            "ctx": {},
+            "payload": {"action": "get"},
+        },
+    }
+)
+named_outcome = (named_recv() or {}).get("payload", {}).get("outcome", {})
+named_snapshot = named_outcome.get("result") or {}
+check(
+    "具名档的设置落在自己的子目录",
+    str(named_snapshot.get("path", "")).startswith(named_sandbox)
+    and named_snapshot.get("path", "").endswith("echoteam/profiles/coder-002/agent.json"),
+    str(named_snapshot.get("path")),
+)
+check(
+    "具名档快照带回档名/实例/人格",
+    named_snapshot.get("profile") == "coder-002"
+    and named_snapshot.get("instance") == "echoteam-coder-002"
+    and named_snapshot.get("persona") == "Coder-002"
+    and named_snapshot.get("module_id") == named_id,
+    str(named_snapshot),
+)
+named_send({"type": "drain", "payload": {"deadline_ms": 2000}})
+try:
+    named.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    named.kill()
 
 print()
 if failures:

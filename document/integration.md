@@ -92,6 +92,8 @@ curl -X POST http://127.0.0.1:8788/api/agents \
 | `ECHOTEAM_MAX_WAIT_SECS` | 120 | 上限 |
 | `ECHOTEAM_LOG` | `info` | `echo-team-mcp` 日志级别 |
 | `ECHOTEAM_CONFIG_DIR` | 按 XDG / 宿主目录推断 | 配置根目录，见 [设置与状态文件](./settings-store.md) |
+| `ECHOTEAM_PROFILE` | 空（默认档） | 配置档名；具名档的配置在 `echoteam/profiles/<p>/`，模块 id / 实例名也按它派生 |
+| `ECHOTEAM_PERSONA` | `Alice` | 该档实例归属的 Core 人格（仅 `agent-module-echo-team` 读） |
 
 环境变量可以覆盖文件，**但只读**——保存永远只写文件。
 
@@ -106,6 +108,7 @@ curl -X POST http://127.0.0.1:8788/api/agents \
 | Core 实例里没有 `team_wait_events` | 正常：hook 泵独占事件队列 | 收到 `<echoteam_message_hook>` 用 `team_send_message` 回复 |
 | 卡片不见了 | bundle 没装 / 版本不匹配 | 见上文安装步骤；再看设置页的 UI 加载状态 |
 | 改了令牌但没生效 | 改的不是那份文件 | 卡片状态行下面有 `path` 字段，看它指向哪 |
+| 连上新 Agent 后旧 Agent 掉线 | 两个身份共用了一份 `agent.json`（同一档） | 新身份要单独一条 `[[module]]` 条目 + 独立 `ECHOTEAM_PROFILE`，各自一档 |
 | `team_whoami` 报 401 | 令牌无效 | 重新取 `agent-token.txt` |
 | `team_read_messages` 报 forbidden | 不是该频道成员 | 用 `team_list_channels` 确认可见范围 |
 | 发了消息界面没有 | 服务端拒绝了 | 独立 MCP 调 `team_wait_events` 看有没有 `error` 事件；Core 路线看模块日志 |

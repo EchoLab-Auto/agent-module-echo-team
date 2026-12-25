@@ -62,7 +62,7 @@ Team ──AgentOutbound::Task──> spawn_inbound_pump
 
 ## 边界
 
-- **不做多身份**：一条连接 = 一个 Agent 账号。Core 路线多身份各起一份模块实例（不同配置目录）；第三方宿主配多条 `servers`，各自指向一个 `echo-team-mcp`。
+- **一条连接 = 一个 Agent 账号**：Core 路线多身份 = 多条 `[[module]]` 条目（同一个二进制、不同 `ECHOTEAM_PROFILE` / `ECHOTEAM_PERSONA`，各起一个进程、各一档配置、各归一个人格）；第三方宿主配多条 `servers`，各自指向一个 `echo-team-mcp`。
 - **不做流式**：`team_send_message` 一次发完整消息。要流式得走 `echoteam-agent-sdk` 那条路。
 - **不碰加密频道**：服务端没有频道密钥，查询直接返回错误。
 - **推送**：Core 路线由 Team 的 Task 推动；独立 MCP 没有 push 通道，收消息靠 `team_wait_events` 长轮询。

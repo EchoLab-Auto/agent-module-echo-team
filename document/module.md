@@ -115,4 +115,4 @@ Team ──AgentOutbound::Task──> 入站泵
 - **一条连接**。Team 连接由本进程持有（Core 路线）；`echo-team-mcp` 只在第三方宿主路线里被拉起。
 - **状态心跳归本模块**。`runtime::publish_status` 每 2 秒写 `status.json`，面板命令域读它。
 - **不缓存**。设置与状态每次都读盘。
-- **不做多身份**。一个模块实例 = 一个 Agent 身份；多身份各起一份实例、各用配置目录。
+- **多身份 = 多条 `[[module]]` 条目**。一个模块进程 = 一个 Agent 身份：具名档由 `ECHOTEAM_PROFILE` 派生模块 id（`echo-agent.echo-team.<p>`）、实例名（`echoteam-<p>`）与配置目录（`echoteam/profiles/<p>/`）；`ECHOTEAM_PERSONA` 决定归属人格。进程、配置、会话（`account` 维度）、工具与提示词四个层面各自隔离。

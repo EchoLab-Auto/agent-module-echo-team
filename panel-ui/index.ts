@@ -30,7 +30,7 @@ import { watch } from 'vue';
 import { definePanelExtension, registerPanelExtension, state } from '@echo-agent/panel';
 
 import TeamConnectionCard from './components/TeamConnectionCard.vue';
-import { MODULE_ID, consumeInvokeResult, loadSettings } from './echo-team-store';
+import { MODULE_ID, consumeInvokeResult, loadAllSettings } from './echo-team-store';
 
 /** 卡片 id（与 `railCardSlots` / `railCards` 里必须一致）。 */
 const CARD_ID = 'echo-team-connection';
@@ -57,7 +57,7 @@ registerPanelExtension(
         watch(
           () => [state.connected, context.core.value, context.teamId.value] as const,
           () => {
-            if (state.connected) loadSettings();
+            if (state.connected) loadAllSettings();
           },
           { immediate: true },
         );
