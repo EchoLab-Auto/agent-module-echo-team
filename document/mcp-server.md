@@ -28,17 +28,18 @@ Core 路线只拉起 `agent-module-echo-team`。这个 crate 的库仍被模块�
 | 模块 | 责任 |
 |---|---|
 | `client.rs` | 连 Team、重连、查询配对、配置热改 |
-| `tools.rs` | 六个工具的定义（MCP `Tool`）；`instance_decls` 派生实例用的五个 |
+| `tools.rs` | 七个工具的定义（MCP `Tool`）；`instance_decls` 派生实例用的六个 |
 | `prompts.rs` | 四个提示词模板（MCP `Prompt`，也是 Core 文本块的正文源） |
-| `server.rs` | 把上面三样装成 `ServerHandler`；`TeamServer::invoke_tool` 与实例入口共用 |
+| `upload.rs` | 发图片 / 文件：`POST /api/attachments` 上传本机文件（Agent 令牌） |
+| `server.rs` | 把上面几样装成 `ServerHandler`；`TeamServer::invoke_tool` 与实例入口共用 |
 | `config.rs` | 设置文件 + 环境变量 |
 | `status.rs` | 状态文件读写 |
 | `runtime.rs` | 配置热重载与状态发布两个后台任务 |
 
 ## 工具与提示词
 
-对外提供六个工具与四个提示词，都由本 crate 定义。Core 实例从 `instance_decls` 取
-其中五个（去掉 `team_wait_events`）。
+对外提供七个工具与四个提示词，都由本 crate 定义。Core 实例从 `instance_decls` 取
+其中六个（去掉 `team_wait_events`）。
 
 | 工具 | 用途 |
 |---|---|
@@ -47,6 +48,7 @@ Core 路线只拉起 `agent-module-echo-team`。这个 crate 的库仍被模块�
 | `team_list_members` | 成员（谁是人、谁是 Agent、`username` 是什么） |
 | `team_read_messages` | 读历史，`before_seq` 往下翻页 |
 | `team_send_message` | 以 Agent 身份发消息（`reply_to` 可指定回复对象） |
+| `team_send_file` | 以 Agent 身份发图片 / 文件：先 `POST /api/attachments` 上传，再带 `Block::Attachment` 发消息（可带 `text` / `reply_to`） |
 | `team_wait_events` | 等事件：被 @、单聊、旁听消息、取消、审批结果。仅独立 MCP 有 |
 
 三条实现上的取舍：

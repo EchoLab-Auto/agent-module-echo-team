@@ -104,7 +104,7 @@ impl ServerHandler for TeamServer {
         if !TeamServer::tool_exists(name) {
             // 唯一走协议错误的路径：名字都不认识，没法路由
             return Err(McpError::invalid_params(
-                format!("未知工具「{name}」；可用：team_whoami / team_list_channels / team_list_members / team_read_messages / team_send_message / team_wait_events"),
+                format!("未知工具「{name}」；可用：team_whoami / team_list_channels / team_list_members / team_read_messages / team_send_message / team_send_file / team_wait_events"),
                 None,
             ));
         }
@@ -130,6 +130,7 @@ impl TeamServer {
                 | "team_list_members"
                 | "team_read_messages"
                 | "team_send_message"
+                | "team_send_file"
                 | "team_wait_events"
         )
     }
@@ -153,6 +154,7 @@ impl TeamServer {
             "team_list_members" => self.list_members(args).await,
             "team_read_messages" => self.read_messages(args).await,
             "team_send_message" => self.send_message(args).await,
+            "team_send_file" => self.send_file(args).await,
             "team_wait_events" => self.wait_events(args).await,
             other => Err(format!("未知工具「{other}」")),
         }
@@ -322,6 +324,65 @@ impl TeamServer {
         ))
     }
 
+    /// 发图片 / 文件：先把本机文件上传到 Team（`POST /api/attachments`），
+    /// 再发一条带 `Block::Attachment` 的消息（可选附带正文与 reply_to）。
+    async fn send_file(&self, args: &Option<JsonObject>) -> Result<String, String> {
+        let channel_id = arg_text(args, "channel_id")
+            .ok_or_else(|| "缺少参数 channel_id".to_string())?;
+        let path = arg_text(args, "path").ok_or_else(|| "缺少参数 path".to_string())?;
+        if path.starts_with("node://") {
+            return Err(
+                "team_send_file 只能发本机文件；node:// 是别的节点上的路径，先在那边落盘再发"
+                    .to_string(),
+            );
+        }
+        let reply_to = arg_text(args, "reply_to");
+        let name = arg_text(args, "name");
+        let text = arg_text(args, "text");
+
+        let config = self.client.config().await;
+        if let Some(reason) = config.missing() {
+            return Err(format!("还没配置 EchoTeam：{reason}，没法上传附件。"));
+        }
+        let origin = crate::upload::http_origin(&config.url)
+            .ok_or_else(|| format!("Team 服务端地址不合法：{}", config.url))?;
+        let uploaded =
+            crate::upload::upload_path(&origin, &config.token, &channel_id, &path, name.as_deref())
+                .await?;
+
+        let mut blocks: Vec<Block> = Vec::new();
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            blocks.push(Block::Text { text });
+        }
+        blocks.push(Block::Attachment {
+            name: uploaded.name.clone(),
+            url: uploaded.url.clone(),
+            mime: uploaded.mime.clone(),
+            size: uploaded.size,
+        });
+        self.client
+            .send_blocks(&channel_id, blocks, reply_to.clone())
+            .await?;
+
+        let kind = if uploaded.mime.starts_with("image/") {
+            "图片"
+        } else {
+            "文件"
+        };
+        Ok(format!(
+            "已上传{kind}「{}」（{}，{}）并交给连接（频道 {channel_id}{}）。\
+             与发文本一样，服务端不返回发消息的成功回执，所以这不等于「已落库」；\
+             如果失败，之后 team_wait_events 里会出现一条 error 事件。",
+            uploaded.name,
+            uploaded.mime,
+            size_text(uploaded.size),
+            match &reply_to {
+                Some(id) => format!("，回复 {id}"),
+                None => String::new(),
+            }
+        ))
+    }
+
     async fn wait_events(&self, args: &Option<JsonObject>) -> Result<String, String> {
         let config = self.client.config().await;
         let requested = arg_u64(args, "timeout_secs").unwrap_or(config.default_wait_secs);
@@ -478,7 +539,7 @@ fn render_event(event: AgentOutbound, names: &[Member]) -> String {
                 ));
             }
             out.push_str(
-                "\n回复用 team_send_message（渠道 id 用上面的频道 id，reply_to 填触发消息 id）。",
+                "\n回复用 team_send_message（渠道 id 用上面的频道 id，reply_to 填触发消息 id）；\n要发图片或文件用 team_send_file（channel_id / path，可选 text / reply_to）。",
             );
             out
         }
@@ -560,5 +621,29 @@ mod tests {
         // 没有附件：就是纯文本，不出现「附件：」
         let plain = Message::new_text("chn_1", "usr_1", 7, "hi");
         assert_eq!(message_body(&plain), "hi");
+    }
+
+    #[tokio::test]
+    async fn send_file_validates_arguments_before_touching_the_network() {
+        let server = TeamServer::new(Client::new(crate::config::Config::default()));
+
+        let missing = server.invoke_tool("team_send_file", &None).await.unwrap_err();
+        assert!(missing.contains("channel_id"), "{missing}");
+
+        let node = serde_json::json!({"channel_id": "chn_1", "path": "node://peer/tmp/a.png"})
+            .as_object()
+            .cloned();
+        let node_err = server.invoke_tool("team_send_file", &node).await.unwrap_err();
+        assert!(node_err.contains("本机"), "{node_err}");
+
+        // 默认配置没有令牌：说清楚「还没配置」，而不是发一个注定 401 的请求
+        let unconfigured = serde_json::json!({"channel_id": "chn_1", "path": "/tmp/a.png"})
+            .as_object()
+            .cloned();
+        let config_err = server
+            .invoke_tool("team_send_file", &unconfigured)
+            .await
+            .unwrap_err();
+        assert!(config_err.contains("还没配置"), "{config_err}");
     }
 }

@@ -2,8 +2,8 @@
 
 两种接入方式，**同一个 Agent 身份只选一种**。同时连接会互相挤掉。
 
-- Core：`agent-module-echo-team` 自己连接 `/ws/agent`，向 Core 注册 `echoteam` 实例、五个工具、提示词和面板入口。任务通过 `core_api.submit_input` 交给 Core，回复调用 `team_send_message`。
-- 第三方 MCP 宿主：启动 `echo-team-mcp`，通过 stdio 使用六个工具和提示词。不需要 Core。
+- Core：`agent-module-echo-team` 自己连接 `/ws/agent`，向 Core 注册 `echoteam` 实例、六个工具、提示词和面板入口。任务通过 `core_api.submit_input` 交给 Core，回复调用 `team_send_message`。
+- 第三方 MCP 宿主：启动 `echo-team-mcp`，通过 stdio 使用七个工具和提示词。不需要 Core。
 
 两个入口共享工具实现。不同身份应使用不同的配置目录。
 
@@ -16,13 +16,14 @@
 | `team_list_members` | 成员（谁是人、谁是 Agent、`username` 是什么） |
 | `team_read_messages` | 读历史，`before_seq` 往下翻页 |
 | `team_send_message` | 以 Agent 身份发消息（`reply_to` 可指定回复对象） |
+| `team_send_file` | 以 Agent 身份发图片 / 文件（上传本机文件；可带 `text` / `reply_to`） |
 | `team_wait_events` | 等事件：被 @、单聊、旁听消息、取消、审批结果 |
 
 `team_wait_events` 仅用于独立 MCP。Core 实例由 hook 接收任务，不主动轮询。
 
 ## 附件（图片 / 文件）
 
-消息里带 `Block::Attachment` 时：
+**收**：消息里带 `Block::Attachment` 时：
 
 - 服务端把附件清单写进给 Agent 的指令正文（名称 / MIME / 大小 / 下载地址）；
 - 模块把任务交给 Core 之前，用 Agent 自己的令牌（`atk_…`）把附件下载到本机：
@@ -33,6 +34,11 @@
 - `team_read_messages` 与 `team_wait_events` 的输出同样附带附件清单。
 
 下载失败或超过大小上限的附件只在对应 `files` 条目里带 `error`，不拦整条消息。
+
+**发**：`team_send_file(channel_id, path, name?, text?, reply_to?)` 用同一个 Agent
+令牌 `POST /api/attachments?channel_id=…&filename=…` 上传本机文件（≤32 MB，MIME
+按扩展名推断），再把 `Block::Attachment` 放进消息发出。服务端对 Agent 上传的要求
+比人类多两条：必须带 `channel_id`，且必须能在这个频道发言。
 
 ## 提示词
 
@@ -175,7 +181,7 @@ python3 scripts/mcp-e2e.py ./target/debug/echo-team-mcp
 |---|---|
 | [架构](document/architecture.md) | 两条接入路线、为什么同一个身份只走一条连接、实例 hook |
 | [设置与状态文件](document/settings-store.md) | 两个单向文件、优先级、热重载、10 秒判死 |
-| [MCP server](document/mcp-server.md) | 六个工具、四个提示词、连接与重连 |
+| [MCP server](document/mcp-server.md) | 七个工具、四个提示词、连接与重连 |
 | [Core 模块](document/module.md) | 贡献清单、实例 hook、面板命令域 |
 | [面板卡片](document/panel-card.md) | 卡片结构、数据通路、状态口径、令牌遮罩 |
 | [接入与排障](document/integration.md) | 安装步骤、`modules.toml`、环境变量、对照表 |

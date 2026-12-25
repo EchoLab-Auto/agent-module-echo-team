@@ -18,7 +18,7 @@ Core 路线（实例 + hook）
   Core ──spawn stdio──> agent-module-echo-team ──ws──> Team /ws/agent
     │                     │  on_ready：连 Team / 看设置 / 写心跳
     │                     │  贡献：Text×4、Command×1、panel_ui×1、
-    │                     │        echo-agent.instance（echoteam，5 个工具）
+    │                     │        echo-agent.instance（echoteam，6 个工具）
     │                     │
     │  ◀── submit_input ── 入站泵 ◀── AgentOutbound::Task ── Team
     │        └─> 每实例串行 worker ── AgentMessageHook ──> 一轮 turn
@@ -29,8 +29,8 @@ Core 路线（实例 + hook）
 
 | 组件 | 拥有什么 | 不拥有什么 |
 |---|---|---|
-| `agent-module-echo-team`（Core 路线） | Team 连接、`echoteam` 实例与 5 个实例工具、4 个提示词文本块、面板命令域、状态心跳 | 独立 MCP 协议 |
-| `echo-team-mcp` | 独立 MCP server：6 个工具、4 个提示词、连接与状态心跳 | Core 的实例 / hook |
+| `agent-module-echo-team`（Core 路线） | Team 连接、`echoteam` 实例与 6 个实例工具、4 个提示词文本块、面板命令域、状态心跳 | 独立 MCP 协议 |
+| `echo-team-mcp` | 独立 MCP server：7 个工具、4 个提示词、连接与状态心跳 | Core 的实例 / hook |
 | `panel-ui` 卡片 | 人看到的表单与状态 | 任何真值（经命令域读写） |
 
 ## 为什么同一个身份只走一条连接
@@ -43,7 +43,7 @@ Core 路线还有一条约束把连接钉在模块里：`core_api.submit_input` 
 
 工具与提示词定义留在 `echo-team-mcp` crate，两条路共用：
 
-- **工具**：`tools::all()` 是 6 个工具的唯一定义；`tools::instance_decls()` 从同一份 schema 派生实例用的 5 个（去掉 `team_wait_events`）。MCP 的 `call_tool` 与实例入口共用 `TeamServer::invoke_tool` 这一份实现。
+- **工具**：`tools::all()` 是 7 个工具的唯一定义；`tools::instance_decls()` 从同一份 schema 派生实例用的 6 个（去掉 `team_wait_events`）。MCP 的 `call_tool` 与实例入口共用 `TeamServer::invoke_tool` 这一份实现。
 - **提示词**：`prompts::TEMPLATES` 是 4 个模板的唯一定义。Core 的 Text 贡献正文取自同一个常量（`prompts::body`），不是另一份副本。
 - **面板卡片**：需要「被 Core 挂载的模块」这个身份，纯 MCP 给不了——这是模块仍存在的理由。
 

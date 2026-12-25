@@ -322,11 +322,27 @@ impl Client {
         text: &str,
         reply_to: Option<String>,
     ) -> Result<(), String> {
-        self.send(AgentInbound::SendMessage {
-            channel_id: channel_id.to_string(),
-            blocks: vec![Block::Text {
+        self.send_blocks(
+            channel_id,
+            vec![Block::Text {
                 text: text.to_string(),
             }],
+            reply_to,
+        )
+        .await
+    }
+
+    /// 发任意 blocks（正文、附件……）。`send_message` 是只有正文的特例，
+    /// `team_send_file` 用它带 `Block::Attachment`。
+    pub async fn send_blocks(
+        &self,
+        channel_id: &str,
+        blocks: Vec<Block>,
+        reply_to: Option<String>,
+    ) -> Result<(), String> {
+        self.send(AgentInbound::SendMessage {
+            channel_id: channel_id.to_string(),
+            blocks,
             reply_to,
         })
         .await

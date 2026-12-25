@@ -302,6 +302,7 @@ dependencies = [
  "anyhow",
  "echoteam-domain",
  "futures-util",
+ "reqwest",
  "rmcp",
  "serde",
  "serde_json",

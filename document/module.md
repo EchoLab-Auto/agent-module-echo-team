@@ -28,7 +28,7 @@ link: []
 | `Text` × 4 | `echo-agent.echo-team:prompt:*` 四个文本块键 | 模型的提示词装配 |
 | `Command` × 1 | `echo-team.settings` | 面板（`InvokeModuleOp`） |
 | `Custom{kind:"panel_ui"}` × 1 | 扩展 id = 模块 id，bundle 路径 + `sdk_version` | Panel |
-| `Custom{kind:"echo-agent.instance"}` × 1 | 实例 `echoteam`（platform 同值）、`display_name = EchoTeam`、`persona = Alice`、5 个工具 | Core 的实例系统 / hook |
+| `Custom{kind:"echo-agent.instance"}` × 1 | 实例 `echoteam`（platform 同值）、`display_name = EchoTeam`、`persona = Alice`、6 个工具 | Core 的实例系统 / hook |
 
 实例的 `tools` 与 MCP 同一份 schema：`echo_team_mcp::tools::instance_decls(模块 id)`
 从 `tools::all()` 派生 5 个（去掉 `team_wait_events`），只有 `team_send_message` 标
@@ -53,7 +53,7 @@ Team ──AgentOutbound::Task──> 入站泵
   用服务端给的 `task.instruction`，`metadata` 带 task_id / channel_id / message_id /
   turn_index 等字段，供模型拼 `team_send_message`。
 - 实例 op 由 Core 以 `<instance>:<op>` 寻址：`echoteam:start` / `echoteam:stop` 回 ok，
-  `echoteam:custom` 是工具调用的统一入口（`method` = 工具名），不在 5 个实例工具里的
+  `echoteam:custom` 是工具调用的统一入口（`method` = 工具名），不在 6 个实例工具里的
   一律 `unknown_tool`。
 
 **为什么实例工具里没有 `team_wait_events`**：实例路径是 hook 驱动的，事件队列由入站泵

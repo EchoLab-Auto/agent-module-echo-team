@@ -16,7 +16,7 @@ use std::sync::Arc;
 use rmcp::model::{JsonObject, Tool};
 use serde_json::json;
 
-/// 六个工具：读身份、读目录、读消息、发消息、等事件。
+/// 七个工具：读身份、读目录、读消息、发消息、发文件/图片、等事件。
 pub fn all() -> Vec<Tool> {
     vec![
         Tool::new(
@@ -100,6 +100,41 @@ pub fn all() -> Vec<Tool> {
             })),
         ),
         Tool::new(
+            "team_send_file",
+            "以当前 Agent 账号的身份往频道里发一个图片或文件：先把本机文件上传到 Team，\
+             再发一条带附件的消息。可选的 text 作为随附件一起发的正文（可以 @ 人），\
+             reply_to 指定回复哪条消息。图片（image/*）在客户端里显示为缩略图，\
+             其他文件显示为可下载的文件卡片。服务端不返回发消息的成功回执，\
+             返回成功只代表「已上传并交给连接」。",
+            schema(json!({
+                "type": "object",
+                "properties": {
+                    "channel_id": {
+                        "type": "string",
+                        "description": "目标频道 id"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "要发送的本机文件路径（建议用绝对路径；相对路径按进程当前目录解析）"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "可选：在频道里显示的文件名（缺省用源文件名）"
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "可选：随附件一起发的正文（纯文本，可 @某人）"
+                    },
+                    "reply_to": {
+                        "type": "string",
+                        "description": "可选：要回复的消息 id"
+                    }
+                },
+                "required": ["channel_id", "path"],
+                "additionalProperties": false
+            })),
+        ),
+        Tool::new(
             "team_wait_events",
             "等待 Team 里发生的事（有人 @ 我、单聊消息、我订阅的频道有新消息、\
              任务被取消、审批结果）。最多等 timeout_secs 秒；没等到返回空，\
@@ -146,8 +181,8 @@ pub fn instance_decls(package: &str) -> Vec<serde_json::Value> {
                 "parameters": tool.input_schema.as_ref(),
                 "category": "module",
                 "package": package,
-                // 成功调用即产生频道里一条可见消息——只有发消息这一个工具
-                "visible_reply": name == "team_send_message",
+                // 成功调用即产生频道里一条可见消息——发文本与发附件两个工具
+                "visible_reply": name == "team_send_message" || name == "team_send_file",
             })
         })
         .collect()
@@ -173,7 +208,7 @@ mod tests {
     #[test]
     fn instance_decls_exclude_wait_events_and_mark_visible_reply() {
         let decls = instance_decls("echo-agent.echo-team");
-        assert_eq!(decls.len(), 5, "实例工具 5 个（wait_events 不进实例侧）");
+        assert_eq!(decls.len(), 6, "实例工具 6 个（wait_events 不进实例侧）");
         assert!(decls.iter().all(|d| d["name"] != "team_wait_events"));
         let send = decls
             .iter()
@@ -182,6 +217,12 @@ mod tests {
         assert_eq!(send["visible_reply"], true);
         assert_eq!(send["package"], "echo-agent.echo-team");
         assert!(send["parameters"]["properties"]["channel_id"].is_object());
+        let send_file = decls
+            .iter()
+            .find(|d| d["name"] == "team_send_file")
+            .expect("send_file tool");
+        assert_eq!(send_file["visible_reply"], true);
+        assert!(send_file["parameters"]["properties"]["path"].is_object());
         let whoami = decls
             .iter()
             .find(|d| d["name"] == "team_whoami")

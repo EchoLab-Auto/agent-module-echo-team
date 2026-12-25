@@ -15,8 +15,8 @@ link: ["architecture | 架构", "mcp-server | MCP server", "module | Core 模块
 
 | 组成 | 是什么 | 入口 |
 |---|---|---|
-| `crates/agent-module-echo-team` | **Core 模块**：自己连 Team，注册 `echoteam` 实例（5 个工具）、4 个提示词文本块、面板命令域与卡片 | [Core 模块](./module.md) |
-| `crates/echo-team-mcp` | **独立 MCP server**：给第三方 MCP 宿主用（6 个工具、4 个提示词） | [MCP server](./mcp-server.md) |
+| `crates/agent-module-echo-team` | **Core 模块**：自己连 Team，注册 `echoteam` 实例（6 个工具）、4 个提示词文本块、面板命令域与卡片 | [Core 模块](./module.md) |
+| `crates/echo-team-mcp` | **独立 MCP server**：给第三方 MCP 宿主用（7 个工具、4 个提示词） | [MCP server](./mcp-server.md) |
 | `panel-ui/` | 侧边栏卡片的 ES bundle | [面板卡片](./panel-card.md) |
 
 外加 `scripts/` 下四个自检脚本，覆盖协议层与两条端到端链路。
@@ -41,7 +41,7 @@ link: ["architecture | 架构", "mcp-server | MCP server", "module | Core 模块
 
 **子系统层**
 
-- [mcp-server.md](./mcp-server.md) — `echo-team-mcp`：六个工具、四个提示词、连接与重连
+- [mcp-server.md](./mcp-server.md) — `echo-team-mcp`：七个工具、四个提示词、连接与重连
 - [module.md](./module.md) — `agent-module-echo-team`：贡献清单、实例 hook、面板命令域
 - [panel-card.md](./panel-card.md) — 面板卡片：结构、数据通路、状态口径、令牌遮罩
 

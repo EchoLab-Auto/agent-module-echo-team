@@ -14,8 +14,9 @@
 //!
 //! - [`config`]：设置文件 + 环境变量（面板卡片写的就是它读的那份）
 //! - [`client`]：连 Team 的 `/ws/agent`、重连、查询配对、配置热改
-//! - [`tools`]：六个工具定义（MCP `Tool`）
-//! - [`prompts`]：三个提示词模板（MCP `Prompt`）
+//! - [`tools`]：七个工具定义（MCP `Tool`）
+//! - [`prompts`]：四个提示词模板（MCP `Prompt`）
+//! - [`upload`]：发图片 / 文件——把本机文件上传到 Team（HTTP）
 //! - [`server`]：把上面三样装成 `ServerHandler`
 //! - [`status`]：连接状态文件（面板卡片读它）
 //! - [`runtime`]：配置热重载与状态发布两个后台任务
@@ -29,6 +30,7 @@ pub mod runtime;
 pub mod server;
 pub mod status;
 pub mod tools;
+pub mod upload;
 
 pub use client::{Client, LinkHandle, LinkState};
 pub use config::Config;

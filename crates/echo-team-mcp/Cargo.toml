@@ -19,6 +19,8 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+# 发图片 / 文件：Agent 令牌 POST 服务端附件端点（见 src/upload.rs）
+reqwest = { workspace = true }
 
 # 独立产物：`agent-module-echo-team` 二进制（`kind = "stdio"` 的宿主条目用它）。
 [[bin]]

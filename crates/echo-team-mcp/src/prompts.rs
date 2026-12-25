@@ -65,6 +65,7 @@ pub const TEMPLATES: &[Template] = &[
                - metadata.task_id / metadata.turn_index 是任务编号与你在该频道的第几轮\n\
                消息里可能带图片或文件：images 是随消息附带的图片（会直接给你看到），\n\
                files 是已下载到本机的附件（name / path / size，可用文件工具读取 path）\n\
+               要发图片或文件给 Team：用 team_send_file（channel_id / path，可选 text / reply_to）；\n\
                每条 hook 必须用 team_send_message 回一次（channel_id = channel.group_id，reply_to = metadata.message_id）；\n\
                普通文本输出只是后台文本，Team 里看不到。\n\
                需要上下文先调 team_read_messages（channel_id 用 group_id）；不要编造频道 id 或消息 id。",

@@ -603,17 +603,21 @@ mod tests {
     }
 
     #[test]
-    fn 实例贡献带五个工具且平台名是_echoteam() {
+    fn 实例贡献带六个工具且平台名是_echoteam() {
         match instance_contribution() {
             Contribution::Custom { kind, name, payload } => {
                 assert_eq!(kind, INSTANCE_KIND);
                 assert_eq!(name, INSTANCE_NAME);
                 assert_eq!(payload["platform"], INSTANCE_PLATFORM);
                 let tools = payload["tools"].as_array().expect("tools array");
-                assert_eq!(tools.len(), 5, "实例工具 5 个（wait_events 不进实例侧）");
+                assert_eq!(tools.len(), 6, "实例工具 6 个（wait_events 不进实例侧）");
                 assert!(
                     tools.iter().any(|t| t["name"] == "team_send_message"),
                     "必须有发消息工具"
+                );
+                assert!(
+                    tools.iter().any(|t| t["name"] == "team_send_file"),
+                    "必须有发图片 / 文件工具"
                 );
             }
             other => panic!("实例贡献必须是 Custom：{other:?}"),

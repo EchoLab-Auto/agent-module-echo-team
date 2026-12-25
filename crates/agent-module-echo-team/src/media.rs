@@ -46,29 +46,9 @@ pub fn attachments_of(blocks: &[Block]) -> Vec<(String, String, u64, String)> {
 
 /// 把 Agent 网关的 ws 地址换成同源的 HTTP 基点（下载附件用）。
 ///
-/// `ws://127.0.0.1:8788/ws/agent` → `http://127.0.0.1:8788`；
-/// `wss://…` → `https://…`；带路径前缀的地址（`https://host/echoteam`）保留前缀。
-/// 地址里没有 host 时返回 `None`。
-pub fn http_origin(ws_url: &str) -> Option<String> {
-    let (scheme, rest) = if let Some(rest) = ws_url.strip_prefix("ws://") {
-        ("http", rest)
-    } else if let Some(rest) = ws_url.strip_prefix("wss://") {
-        ("https", rest)
-    } else if let Some(rest) = ws_url.strip_prefix("http://") {
-        ("http", rest)
-    } else if let Some(rest) = ws_url.strip_prefix("https://") {
-        ("https", rest)
-    } else {
-        return None;
-    };
-    // 去掉 `/ws/agent` 这类网关路径：附件 URL 是 `/api/attachments/...`（站内绝对路径）。
-    let mut parts = rest.splitn(2, '/');
-    let host = parts.next().unwrap_or("").trim();
-    if host.is_empty() {
-        return None;
-    }
-    Some(format!("{scheme}://{host}"))
-}
+/// 实现在 `echo_team_mcp::upload`——上传（发图片 / 文件）与下载用的是同一套
+/// 换算，别在这边再留一份。
+pub use echo_team_mcp::upload::http_origin;
 
 /// 把附件 URL 拼成绝对地址：已是 http(s) 的原样返回，否则接在 `origin` 后面。
 pub fn absolute_attachment_url(origin: &str, url: &str) -> String {
@@ -243,24 +223,6 @@ async fn store_image(host: &HostClient, path: &str, mime: &str) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn http_origin_maps_ws_to_http() {
-        assert_eq!(
-            http_origin("ws://127.0.0.1:8788/ws/agent").as_deref(),
-            Some("http://127.0.0.1:8788")
-        );
-        assert_eq!(
-            http_origin("wss://team.example.com/ws/agent").as_deref(),
-            Some("https://team.example.com")
-        );
-        assert_eq!(
-            http_origin("ws://host:8788").as_deref(),
-            Some("http://host:8788")
-        );
-        assert_eq!(http_origin("not-a-url"), None);
-        assert_eq!(http_origin("ws:///ws/agent"), None);
-    }
 
     #[test]
     fn absolute_attachment_url_joins_relative_paths() {
